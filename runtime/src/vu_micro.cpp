@@ -1,0 +1,1874 @@
+#include "ps2/spans.hpp"
+#include "vu_micro.hpp"
+
+#include "gs/gif.hpp"
+#include "gs/queue.hpp"
+#include "vif.hpp"
+#include "vu_jit_web.hpp"
+#include "hw.hpp"
+#include "ps2/fpu.hpp"
+#include "ps2/os.hpp"
+#include "ps2/system.hpp"
+#include "ps2/vu.hpp"
+#include "ps2/vu_live.hpp"
+#include "ps2/vu_ops.hpp"
+#if defined(PS2_VU_DOUBLE)
+#include "ps2/vu_fast.hpp"
+#endif
+
+#include "ps2/state.hpp"
+
+#include <bit>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace ps2::vu {
+
+std::uint32_t g_trace_vu1_pc = 0;  // entry of the vector program run last (shown by the GS draw trace)
+
+// The vector program that runs now: its entry, its key and whether it is a compiled one. For the report of a packet that does not end;
+// defined below, where the table of entries is.
+static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled);
+
+namespace {
+
+struct Unit {
+    Vu0Regs *regs;
+    std::uint8_t *code;
+    std::uint8_t *data;
+    std::uint32_t code_mask;
+    std::uint32_t data_qwords;
+    std::uint32_t tpc;
+    vuops::FlagPipe *pipe = nullptr;
+    // What a branch reads of the integer registers: the values from before the
+    // previous instruction when that one wrote them (see BranchView).
+    const std::uint16_t *branch_vi = nullptr;
+    // FSSET waits for the upper instruction of its pair: the sticky flags it
+    // sets replace those of the status that instruction writes (Metal Gear
+    // Solid 3 clears them next to an OPMSUB before testing its collision
+    // triangles). Follows upstream b7371e8.
+    std::int32_t fsset = -1;
+};
+
+Vu0Regs g_vu1;
+std::uint32_t g_generation[2] = {1, 1};
+std::uint32_t g_top = 0, g_itop = 0;
+
+struct QDelay {
+    std::uint32_t generation = 0, value = 0;
+};
+
+QDelay g_q_kind[2][2048];
+
+void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, std::uint32_t hi) {
+    if (!pipe.q_pending || !reads_q(hi)) return;
+    const int n = u.code == g_vu1_code ? 1 : 0;
+    QDelay &d = g_q_kind[n][(pc & u.code_mask) >> 3];
+    if (d.generation != g_generation[n]) {
+        d.generation = g_generation[n];
+        d.value = q_read_kind(u.code, u.code_mask, pc);
+    }
+    if (d.value == kQNew) pipe.flush_q(r);
+    else if (d.value == kQDynamic) pipe.sync_q(r);
+}
+
+std::uint64_t g_reported = 0;
+bool g_reference_dry = false;
+
+Unit unit_of(int n) {
+    if (n == 0) return Unit{&g_cpu.vu0, g_vu0_code, g_vu0_mem, 4095u, 256u, g_cpu.vu0.tpc};
+    return Unit{&g_vu1, g_vu1_code, g_vu1_mem, 16383u, 1024u, g_vu1.tpc};
+}
+
+struct UpperOut {
+    int target = -1;
+    Reg128 value{};
+    unsigned dest = 0;
+    bool flags = false;
+    bool has_clip = false;
+    std::uint32_t clip = 0;
+};
+
+constexpr int kAcc = 32;
+
+std::uint32_t mac_flags(const Reg128 &v, unsigned dest) {
+    std::uint32_t mac = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!(dest & (8u >> i))) continue;
+        const std::uint32_t bit = 3u - static_cast<std::uint32_t>(i);
+        const std::uint32_t x = v.w[i];
+        if (!(x & 0x7F800000u)) mac |= 1u << bit;
+        if (x & 0x80000000u) mac |= 1u << (bit + 4);
+        if ((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) mac |= 1u << (bit + 12);
+    }
+    return mac;
+}
+
+void set_flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
+    const std::uint32_t mac = mac_flags(v, dest);
+    r.mac = mac;
+    std::uint32_t status = r.status & 0xFF0u;
+    if (mac & 0x000Fu) status |= 0x1u;
+    if (mac & 0x00F0u) status |= 0x2u;
+    if (mac & 0x0F00u) status |= 0x4u;
+    if (mac & 0xF000u) status |= 0x8u;
+    status |= (status & 0xFu) << 6;
+    r.status = (status & ~0x30u) | (r.status & 0x30u);
+}
+
+template <typename F>
+UpperOut lanes(int target, unsigned dest, bool flags, F f) {
+    UpperOut o;
+    o.target = target;
+    o.dest = dest;
+    o.flags = flags;
+    for (int i = 0; i < 4; ++i)
+        if (dest & (8u >> i)) o.value.w[i] = f(i);
+    return o;
+}
+
+UpperOut upper(Vu0Regs &r, std::uint32_t w) {
+    const unsigned dest = (w >> 21) & 15u, ft = (w >> 16) & 31u, fs = (w >> 11) & 31u, fd = (w >> 6) & 31u, bc = w & 3u;
+    const Reg128 s = r.vf[fs], t = r.vf[ft], acc = r.acc;
+    const std::uint32_t b = t.w[bc];
+    const unsigned funct = w & 63u;
+    if (funct < 0x3C) {
+        switch (funct) {
+        case 0x00: case 0x01: case 0x02: case 0x03: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], b); });
+        case 0x04: case 0x05: case 0x06: case 0x07: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], b); });
+        case 0x08: case 0x09: case 0x0A: case 0x0B: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], b)); });
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], b)); });
+        case 0x10: case 0x11: case 0x12: case 0x13: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], b); });
+        case 0x14: case 0x15: case 0x16: case 0x17: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], b); });
+        case 0x18: case 0x19: case 0x1A: case 0x1B: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], b); });
+        case 0x1C: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], r.q); });
+        case 0x1D: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], r.i); });
+        case 0x1E: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], r.i); });
+        case 0x1F: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], r.i); });
+        case 0x20: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], r.q); });
+        case 0x21: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], r.q)); });
+        case 0x22: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], r.i); });
+        case 0x23: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], r.i)); });
+        case 0x24: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], r.q); });
+        case 0x25: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], r.q)); });
+        case 0x26: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], r.i); });
+        case 0x27: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], r.i)); });
+        case 0x28: return lanes(fd, dest, true, [&](int i) { return fp::add(s.w[i], t.w[i]); });
+        case 0x29: return lanes(fd, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+        case 0x2A: return lanes(fd, dest, true, [&](int i) { return fp::mul(s.w[i], t.w[i]); });
+        case 0x2B: return lanes(fd, dest, false, [&](int i) { return fp::max(s.w[i], t.w[i]); });
+        case 0x2C: return lanes(fd, dest, true, [&](int i) { return fp::sub(s.w[i], t.w[i]); });
+        case 0x2D: return lanes(fd, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+        case 0x2E: {
+            UpperOut o;
+            o.target = static_cast<int>(fd);
+            o.dest = 0xEu;
+            o.flags = true;
+            o.value.w[0] = fp::sub(acc.w[0], fp::mul(s.w[1], t.w[2]));
+            o.value.w[1] = fp::sub(acc.w[1], fp::mul(s.w[2], t.w[0]));
+            o.value.w[2] = fp::sub(acc.w[2], fp::mul(s.w[0], t.w[1]));
+            return o;
+        }
+        case 0x2F: return lanes(fd, dest, false, [&](int i) { return fp::min(s.w[i], t.w[i]); });
+        default: return UpperOut{};
+        }
+    }
+    const unsigned index = ((w >> 6) & 31u) * 4u + (funct & 3u);
+    switch (index) {
+    case 0x00: case 0x01: case 0x02: case 0x03: return lanes(kAcc, dest, true, [&](int i) { return fp::add(s.w[i], b); });
+    case 0x04: case 0x05: case 0x06: case 0x07: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(s.w[i], b); });
+    case 0x08: case 0x09: case 0x0A: case 0x0B: return lanes(kAcc, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], b)); });
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], b)); });
+    case 0x10: case 0x11: case 0x12: case 0x13: {
+        static const int kFrac[4] = {0, 4, 12, 15};
+        return lanes(ft, dest, false, [&](int i) { return fp::from_fixed(s.sw[i], kFrac[index & 3u]); });
+    }
+    case 0x14: case 0x15: case 0x16: case 0x17: {
+        static const int kFrac[4] = {0, 4, 12, 15};
+        return lanes(ft, dest, false, [&](int i) { return fp::to_fixed(s.w[i], kFrac[index & 3u]); });
+    }
+    case 0x18: case 0x19: case 0x1A: case 0x1B: return lanes(kAcc, dest, true, [&](int i) { return fp::mul(s.w[i], b); });
+    case 0x1C: return lanes(kAcc, dest, true, [&](int i) { return fp::mul(s.w[i], r.q); });
+    case 0x1D: return lanes(ft, dest, false, [&](int i) { return s.w[i] & fp::kAbs; });
+    case 0x1E: return lanes(kAcc, dest, true, [&](int i) { return fp::mul(s.w[i], r.i); });
+    case 0x1F: {
+        UpperOut o;
+        o.has_clip = true;
+        o.clip = vuops::clip_value(r, s, t.w[3]);
+        return o;
+    }
+    case 0x20: return lanes(kAcc, dest, true, [&](int i) { return fp::add(s.w[i], r.q); });
+    case 0x21: return lanes(kAcc, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], r.q)); });
+    case 0x22: return lanes(kAcc, dest, true, [&](int i) { return fp::add(s.w[i], r.i); });
+    case 0x23: return lanes(kAcc, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], r.i)); });
+    case 0x24: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(s.w[i], r.q); });
+    case 0x25: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], r.q)); });
+    case 0x26: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(s.w[i], r.i); });
+    case 0x27: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], r.i)); });
+    case 0x28: return lanes(kAcc, dest, true, [&](int i) { return fp::add(s.w[i], t.w[i]); });
+    case 0x29: return lanes(kAcc, dest, true, [&](int i) { return fp::add(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+    case 0x2A: return lanes(kAcc, dest, true, [&](int i) { return fp::mul(s.w[i], t.w[i]); });
+    case 0x2C: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(s.w[i], t.w[i]); });
+    case 0x2D: return lanes(kAcc, dest, true, [&](int i) { return fp::sub(acc.w[i], fp::mul(s.w[i], t.w[i])); });
+    case 0x2E: {
+        UpperOut o;
+        o.target = kAcc;
+        o.dest = 0xEu;
+        o.flags = true;
+        o.value.w[0] = fp::mul(s.w[1], t.w[2]);
+        o.value.w[1] = fp::mul(s.w[2], t.w[0]);
+        o.value.w[2] = fp::mul(s.w[0], t.w[1]);
+        return o;
+    }
+    default: return UpperOut{};
+    }
+}
+
+enum UpperKind : std::uint8_t { kNop, kAdd, kSub, kMadd, kMsub, kMax, kMin, kMul, kAbs, kFtoi, kItof, kClip, kOpmula, kOpmsub };
+enum UpperSource : std::uint8_t { kVec, kBc, kQ, kI };
+
+struct Decoded {
+    std::uint32_t lo = 0, hi = 0;
+    bool valid = false;
+    UpperKind kind = kNop;
+    UpperSource source = kVec;
+    std::uint8_t target = 0, dest = 0, fs = 0, ft = 0, bc = 0, frac = 0;
+    bool flags = false;
+    VfUse use;
+};
+
+Decoded g_decoded[2][2048];
+bool g_flags_used[2] = {true, true};
+// Whether anything in the unit's code memory reads a flag, the clip flags or Q: only then do the cycles of the pipeline matter.
+bool g_clock_used[2] = {true, true};
+bool g_scan[2] = {true, true};
+
+Decoded decode_upper(std::uint32_t lo, std::uint32_t hi) {
+    Decoded d;
+    d.lo = lo;
+    d.hi = hi;
+    d.valid = true;
+    d.use = vf_use(lo, hi);
+    d.dest = static_cast<std::uint8_t>((hi >> 21) & 15u);
+    d.ft = static_cast<std::uint8_t>((hi >> 16) & 31u);
+    d.fs = static_cast<std::uint8_t>((hi >> 11) & 31u);
+    d.bc = static_cast<std::uint8_t>(hi & 3u);
+    const std::uint8_t fd = static_cast<std::uint8_t>((hi >> 6) & 31u);
+    const unsigned funct = hi & 63u;
+    const auto set = [&](UpperKind k, UpperSource src, int target, bool flags) {
+        d.kind = k;
+        d.source = src;
+        d.target = static_cast<std::uint8_t>(target);
+        d.flags = flags;
+    };
+    if (funct < 0x3C) {
+        switch (funct) {
+        case 0x00: case 0x01: case 0x02: case 0x03: set(kAdd, kBc, fd, true); break;
+        case 0x04: case 0x05: case 0x06: case 0x07: set(kSub, kBc, fd, true); break;
+        case 0x08: case 0x09: case 0x0A: case 0x0B: set(kMadd, kBc, fd, true); break;
+        case 0x0C: case 0x0D: case 0x0E: case 0x0F: set(kMsub, kBc, fd, true); break;
+        case 0x10: case 0x11: case 0x12: case 0x13: set(kMax, kBc, fd, false); break;
+        case 0x14: case 0x15: case 0x16: case 0x17: set(kMin, kBc, fd, false); break;
+        case 0x18: case 0x19: case 0x1A: case 0x1B: set(kMul, kBc, fd, true); break;
+        case 0x1C: set(kMul, kQ, fd, true); break;
+        case 0x1D: set(kMax, kI, fd, false); break;
+        case 0x1E: set(kMul, kI, fd, true); break;
+        case 0x1F: set(kMin, kI, fd, false); break;
+        case 0x20: set(kAdd, kQ, fd, true); break;
+        case 0x21: set(kMadd, kQ, fd, true); break;
+        case 0x22: set(kAdd, kI, fd, true); break;
+        case 0x23: set(kMadd, kI, fd, true); break;
+        case 0x24: set(kSub, kQ, fd, true); break;
+        case 0x25: set(kMsub, kQ, fd, true); break;
+        case 0x26: set(kSub, kI, fd, true); break;
+        case 0x27: set(kMsub, kI, fd, true); break;
+        case 0x28: set(kAdd, kVec, fd, true); break;
+        case 0x29: set(kMadd, kVec, fd, true); break;
+        case 0x2A: set(kMul, kVec, fd, true); break;
+        case 0x2B: set(kMax, kVec, fd, false); break;
+        case 0x2C: set(kSub, kVec, fd, true); break;
+        case 0x2D: set(kMsub, kVec, fd, true); break;
+        case 0x2E: set(kOpmsub, kVec, fd, true); d.dest = 0xE; break;
+        case 0x2F: set(kMin, kVec, fd, false); break;
+        default: break;
+        }
+        return d;
+    }
+    static const std::uint8_t kFrac[4] = {0, 4, 12, 15};
+    const unsigned index = ((hi >> 6) & 31u) * 4u + (funct & 3u);
+    switch (index) {
+    case 0x00: case 0x01: case 0x02: case 0x03: set(kAdd, kBc, kAcc, true); break;
+    case 0x04: case 0x05: case 0x06: case 0x07: set(kSub, kBc, kAcc, true); break;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: set(kMadd, kBc, kAcc, true); break;
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: set(kMsub, kBc, kAcc, true); break;
+    case 0x10: case 0x11: case 0x12: case 0x13: set(kItof, kVec, d.ft, false); d.frac = kFrac[index & 3u]; break;
+    case 0x14: case 0x15: case 0x16: case 0x17: set(kFtoi, kVec, d.ft, false); d.frac = kFrac[index & 3u]; break;
+    case 0x18: case 0x19: case 0x1A: case 0x1B: set(kMul, kBc, kAcc, true); break;
+    case 0x1C: set(kMul, kQ, kAcc, true); break;
+    case 0x1D: set(kAbs, kVec, d.ft, false); break;
+    case 0x1E: set(kMul, kI, kAcc, true); break;
+    case 0x1F: set(kClip, kVec, 0, false); break;
+    case 0x20: set(kAdd, kQ, kAcc, true); break;
+    case 0x21: set(kMadd, kQ, kAcc, true); break;
+    case 0x22: set(kAdd, kI, kAcc, true); break;
+    case 0x23: set(kMadd, kI, kAcc, true); break;
+    case 0x24: set(kSub, kQ, kAcc, true); break;
+    case 0x25: set(kMsub, kQ, kAcc, true); break;
+    case 0x26: set(kSub, kI, kAcc, true); break;
+    case 0x27: set(kMsub, kI, kAcc, true); break;
+    case 0x28: set(kAdd, kVec, kAcc, true); break;
+    case 0x29: set(kMadd, kVec, kAcc, true); break;
+    case 0x2A: set(kMul, kVec, kAcc, true); break;
+    case 0x2C: set(kSub, kVec, kAcc, true); break;
+    case 0x2D: set(kMsub, kVec, kAcc, true); break;
+    case 0x2E: set(kOpmula, kVec, kAcc, true); d.dest = 0xE; break;
+    default: break;
+    }
+    return d;
+}
+
+float fin(std::uint32_t x) {
+    const std::uint32_t e = x & 0x7F800000u;
+    if (!e) x &= 0x80000000u;
+    else if (e == 0x7F800000u) x = (x & 0x80000000u) | 0x7F7FFFFFu;
+    float f;
+    std::memcpy(&f, &x, 4);
+    return f;
+}
+
+std::uint32_t fout(float f) {
+    std::uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const std::uint32_t e = x & 0x7F800000u;
+    if (!e) return x & 0x80000000u;
+    if (e == 0x7F800000u) return (x & 0x80000000u) | 0x7F7FFFFFu;
+    return x;
+}
+
+float norm(float f) { return fin(fout(f)); }
+
+void fast_upper(Vu0Regs &r, const Decoded &d, UpperOut &o) {
+    o.target = -1;
+    o.has_clip = false;
+    if (d.kind == kNop) return;
+    const Reg128 &s = r.vf[d.fs], &t = r.vf[d.ft];
+    if (d.kind == kClip) {
+        o.has_clip = true;
+        o.clip = vuops::clip_value(r, s, t.w[3]);
+        return;
+    }
+    o.target = d.target;
+    o.dest = d.dest;
+    o.flags = d.flags;
+    switch (d.kind) {
+    case kAbs:
+        for (int i = 0; i < 4; ++i) o.value.w[i] = s.w[i] & fp::kAbs;
+        return;
+    case kFtoi:
+        for (int i = 0; i < 4; ++i) if (d.dest & (8u >> i)) o.value.w[i] = fp::to_fixed(s.w[i], d.frac);
+        return;
+    case kItof:
+        for (int i = 0; i < 4; ++i) if (d.dest & (8u >> i)) o.value.w[i] = fp::from_fixed(s.sw[i], d.frac);
+        return;
+    case kOpmula:
+        o.value.w[0] = fout(norm(fin(s.w[1]) * fin(t.w[2])));
+        o.value.w[1] = fout(norm(fin(s.w[2]) * fin(t.w[0])));
+        o.value.w[2] = fout(norm(fin(s.w[0]) * fin(t.w[1])));
+        return;
+    case kOpmsub:
+        o.value.w[0] = fout(fin(r.acc.w[0]) - norm(fin(s.w[1]) * fin(t.w[2])));
+        o.value.w[1] = fout(fin(r.acc.w[1]) - norm(fin(s.w[2]) * fin(t.w[0])));
+        o.value.w[2] = fout(fin(r.acc.w[2]) - norm(fin(s.w[0]) * fin(t.w[1])));
+        return;
+    default: break;
+    }
+    std::uint32_t b[4];
+    switch (d.source) {
+    case kVec: for (int i = 0; i < 4; ++i) b[i] = t.w[i]; break;
+    case kBc: for (int i = 0; i < 4; ++i) b[i] = t.w[d.bc]; break;
+    case kQ: for (int i = 0; i < 4; ++i) b[i] = r.q; break;
+    case kI: for (int i = 0; i < 4; ++i) b[i] = r.i; break;
+    }
+    switch (d.kind) {
+    case kAdd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) + fin(b[i])); break;
+    case kSub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) - fin(b[i])); break;
+    case kMul: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(s.w[i]) * fin(b[i])); break;
+    case kMadd: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) + norm(fin(s.w[i]) * fin(b[i]))); break;
+    case kMsub: for (int i = 0; i < 4; ++i) o.value.w[i] = fout(fin(r.acc.w[i]) - norm(fin(s.w[i]) * fin(b[i]))); break;
+    case kMax: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::max(s.w[i], b[i]); break;
+    case kMin: for (int i = 0; i < 4; ++i) o.value.w[i] = fp::min(s.w[i], b[i]); break;
+    default: break;
+    }
+}
+
+void scan_flags(int unit, const std::uint8_t *code, std::uint32_t size) {
+    bool used = false, clock = false;
+    for (std::uint32_t pc = 0; pc < size && !(used && clock); pc += 8) {
+        std::uint32_t lo, hi;
+        lo = load<std::uint32_t>(code + pc);
+        hi = load<std::uint32_t>(code + pc + 4);
+        if (reads_q(hi)) clock = true;
+        if (hi & 0x80000000u) continue;
+        switch (lo >> 25) {
+        case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B: used = clock = true; break;
+        case 0x10: case 0x11: case 0x12: case 0x13: case 0x1C: clock = true; break;
+        case 0x40: clock = clock || waits_q(lo, hi) || q_unit_latency(lo, hi); break;
+        default: break;
+        }
+    }
+    g_flags_used[unit] = used;
+    g_clock_used[unit] = clock;
+    g_scan[unit] = false;
+}
+
+void commit(Vu0Regs &r, const UpperOut &o) {
+    if (o.target < 0) return;
+    if (o.target > 0) {
+        Reg128 &dst = o.target == kAcc ? r.acc : r.vf[o.target];
+        for (int i = 0; i < 4; ++i)
+            if (o.dest & (8u >> i)) dst.w[i] = o.value.w[i];
+    }
+    if (o.flags) set_flags(r, o.value, o.dest);
+}
+
+std::uint8_t *qword(Unit &u, std::uint32_t index) {
+    return u.data + (index & (u.data_qwords - 1)) * 16;
+}
+
+void store_vi(Vu0Regs &r, unsigned index, std::uint32_t value) {
+    if (index) r.vi[index] = static_cast<std::uint16_t>(value);
+}
+
+// The last kicks, oldest overwritten first, for the report of the first packet that does not end.
+struct KickNote {
+    std::uint32_t address = 0, qwords = 0, entry = 0;
+    bool cut = false;
+};
+KickNote g_kicks[8];
+std::uint32_t g_kick_count = 0;
+
+// The distinct (program, kick address) pairs of packets that did not end, and how often each came: the end-of-run summary says whether
+// it is one program or all of them (public issue #69, Nickelodeon Barnyard).
+struct RunawayRow {
+    std::uint64_t key = 0, count = 0;
+    std::uint32_t entry = 0, address = 0;
+    bool compiled = false;
+};
+constexpr std::uint32_t kRunawayRows = 24;
+RunawayRow g_runaway_rows[kRunawayRows];
+std::uint32_t g_runaway_used = 0;
+std::uint64_t g_runaway_total = 0, g_runaway_other = 0;
+
+// The first packet that does not end prints what a log needs to find out why: the program that kicked it, the tags the GIF walks
+// through, the kicks before it and VIF1's state; the next three print one line, then only the counts of the end-of-run summary.
+void note_runaway(std::uint32_t first) {
+    std::uint32_t entry = 0;
+    std::uint64_t key = 0;
+    bool compiled = false;
+    current_program(entry, key, compiled);
+    const std::uint64_t n = ++g_runaway_total;
+    RunawayRow *row = nullptr;
+    for (std::uint32_t i = 0; i < g_runaway_used; ++i)
+        if (g_runaway_rows[i].key == key && g_runaway_rows[i].entry == entry && g_runaway_rows[i].address == first) row = &g_runaway_rows[i];
+    if (!row && g_runaway_used < kRunawayRows) {
+        row = &g_runaway_rows[g_runaway_used++];
+        *row = RunawayRow{key, 0, entry, first, compiled};
+    }
+    if (row) ++row->count;
+    else ++g_runaway_other;
+    if (n > 4) return;
+    std::fprintf(stderr, "[vu1] XGKICK packet without an end, number %llu: kicked at 0x%03X by the program at entry 0x%04X (key %016llX, %s), TOP %u ITOP %u\n",
+                 static_cast<unsigned long long>(n), first, entry, static_cast<unsigned long long>(key), compiled ? "compiled" : "interpreted", g_top, g_itop);
+    if (n > 1) return;
+    std::fprintf(stderr, "[vu1] the GIF reads from there, tag by tag (it would stop at a tag with EOP 1):\n%s", describe_packet(first).c_str());
+    const std::uint32_t shown = std::min<std::uint32_t>(g_kick_count, 8u);
+    std::fprintf(stderr, "[vu1] the kicks before it, oldest first (address, qwords, program entry):");
+    for (std::uint32_t i = shown; i >= 1; --i) {
+        const KickNote &k = g_kicks[(g_kick_count - i) & 7u];
+        std::fprintf(stderr, " 0x%03X/%u/0x%04X%s", k.address, k.qwords, k.entry, k.cut ? "(cut)" : "");
+    }
+    std::fprintf(stderr, "\n");
+    vif::describe_vu1();
+}
+
+// A packet that runs past the end of the data memory goes on at its start; the queue wants it in one piece.
+__attribute__((noinline)) void xgkick_wrapped(Unit &u, std::uint32_t first, std::uint32_t count) {
+    std::uint8_t buffer[16 * 1024 + 16];
+    const std::uint32_t head = u.data_qwords - first;
+    std::memcpy(buffer, u.data + first * 16, head * 16);
+    std::memcpy(buffer + head * 16, u.data, (count - head) * 16);
+    gif::transfer(1, buffer, count);
+}
+
+// The packet is only measured here (one 8-byte read per GIF tag); the bytes are handed over where they lie in the data memory,
+// which gif::transfer copies before it returns, so nothing is copied twice and no 16 KiB buffer is set up for each kick.
+void xgkick(Unit &u, std::uint32_t address) {
+    if (g_reference_dry) return;
+    const std::uint32_t qwords = u.data_qwords, first = address & (qwords - 1);
+    std::uint32_t q = first, count = 0;
+    bool done = false, cut = false;
+    while (!done && count < qwords) {
+        const std::uint64_t tag = vu_ld32(qword(u, q)) | (static_cast<std::uint64_t>(vu_ld32(qword(u, q) + 4)) << 32);
+        ++q;
+        ++count;
+        const std::uint32_t nloop = static_cast<std::uint32_t>(tag) & 0x7FFFu;
+        const bool eop = (tag >> 15) & 1u;
+        const std::uint32_t flg = static_cast<std::uint32_t>(tag >> 58) & 3u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(tag >> 60) & 0xFu;
+        if (!nreg) nreg = 16;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (body > qwords - count) {
+            // The data of this tag is more than the whole memory holds, so it is no tag but vertex data or other noise: the tag and what
+            // follows it are not sent (they only spray random GS registers); what came before it is a whole number of tags.
+            --count;
+            cut = true;
+            break;
+        }
+        q += body;
+        count += body;
+        done = eop;
+    }
+    g_kicks[g_kick_count++ & 7u] = KickNote{first, count, g_trace_vu1_pc & 16383u, cut || !done};
+    // PS2_TRACE_KICK=<file>: every kicked packet as text (its address, its quadwords' words), the same on every host: for
+    // finding where two builds' vector programs part
+    static std::FILE *const kick_trace = [] {
+        const std::string path = os::env("PS2_TRACE_KICK");
+        return path.empty() ? nullptr : os::open(path, "w");
+    }();
+    if (kick_trace && count) [[unlikely]] {
+        // PS2_TRACE_KICK_AT=<n>: at the n-th kick (from 1) the unit's code and data memories go to <file>.code.bin and
+        // <file>.data.bin (the data as little-endian words), to disassemble the program that kicked it (wii/tools/vudis.py)
+        static const std::uint64_t dump_at = std::strtoull(os::env("PS2_TRACE_KICK_AT").c_str(), nullptr, 10);
+        static std::uint64_t kicks = 0;
+        if (++kicks == dump_at) {
+            const std::string base = os::env("PS2_TRACE_KICK");
+            if (std::FILE *f = os::open(base + ".code.bin", "wb")) {
+                std::fwrite(u.code, 1, u.code_mask + 1, f);
+                std::fclose(f);
+            }
+            if (std::FILE *f = os::open(base + ".data.bin", "wb")) {
+                for (std::uint32_t i = 0; i < qwords * 4; ++i) {
+                    const std::uint32_t word = le(vu_ld32(u.data + i * 4));
+                    std::fwrite(&word, 4, 1, f);
+                }
+                std::fclose(f);
+            }
+            // (the registers are the interpreter's: a compiled program keeps its own until it leaves)
+            if (std::FILE *f = os::open(base + ".regs.txt", "w")) {
+                const Vu0Regs &r = *u.regs;
+                for (int i = 0; i < 32; ++i)
+                    std::fprintf(f, "vf%-2d %08X %08X %08X %08X  %g %g %g %g\n", i, r.vf[i].w[0], r.vf[i].w[1], r.vf[i].w[2],
+                                 r.vf[i].w[3], static_cast<double>(r.vf[i].f[0]), static_cast<double>(r.vf[i].f[1]), static_cast<double>(r.vf[i].f[2]), static_cast<double>(r.vf[i].f[3]));
+                std::fprintf(f, "acc  %08X %08X %08X %08X\n", r.acc.w[0], r.acc.w[1], r.acc.w[2], r.acc.w[3]);
+                for (int i = 0; i < 16; ++i) std::fprintf(f, "vi%-2d %04X\n", i, r.vi[i]);
+                std::fprintf(f, "q %08X p %08X i %08X\n", r.q, r.p, r.i);
+                std::fclose(f);
+            }
+        }
+        std::fprintf(kick_trace, "kick %03X qwords %u pc %04X frame %llu\n", first, count, g_trace_vu1_pc & 16383u, static_cast<unsigned long long>(frame_count()));
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint8_t *at = u.data + ((first + i) & (qwords - 1)) * 16;
+            std::fprintf(kick_trace, " %08X %08X %08X %08X\n", vu_ld32(at), vu_ld32(at + 4), vu_ld32(at + 8), vu_ld32(at + 12));
+        }
+    }
+    if (count) {
+        if (first + count <= qwords) gif::transfer(1, u.data + first * 16, count);
+        else xgkick_wrapped(u, first, count);
+    }
+    // More than the whole memory is never a real packet: the GIF met a "tag" that is not one. The packet ends with this kick, as the
+    // console's next XGKICK starts a packet of its own (gif::end_runaway_kick).
+    if (cut || !done) [[unlikely]] {
+        note_runaway(first);
+        gif::end_runaway_kick(first);
+    }
+}
+
+// A VU branch that reads an integer register the instruction right before it
+// wrote sees the value from before that write: the integer pipeline commits
+// after the branch unit reads, and compiled game code counts on it (a loop
+// that decrements its counter just before testing it runs one pass more). A
+// flag reading instruction (FMAND, FCAND...) writing the register does not
+// delay it. PCSX2 calls this the branch VI delay.
+struct BranchView {
+    struct Step {
+        std::uint16_t before[16] = {};
+        std::uint8_t def = 0;
+    };
+    Step hist[4] = {};
+    std::uint16_t view[16] = {};
+
+    // Before an instruction runs: what its branch, if it is one, reads.
+    void arm(Unit &u, const Vu0Regs &r) {
+        const unsigned reg = hist[0].def;
+        if (reg == 0 || (reg & 0x80u)) {
+            u.branch_vi = nullptr;
+            return;
+        }
+        unsigned j = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (hist[i].def == reg) j = i;
+            else break;
+        }
+        std::memcpy(view, r.vi, sizeof view);
+        view[reg] = hist[j].before[reg];
+        u.branch_vi = view;
+    }
+    // Keep the registers as they are before this instruction for the next one.
+    void snapshot(const Vu0Regs &r, std::uint16_t (&now)[16]) const { std::memcpy(now, r.vi, sizeof now); }
+    void commit(const std::uint16_t (&was)[16], std::uint32_t lo, std::uint32_t hi) {
+        for (int i = 3; i > 0; --i) hist[i] = hist[i - 1];
+        std::memcpy(hist[0].before, was, sizeof hist[0].before);
+        const unsigned reg = vi_written_reg(lo, hi);
+        hist[0].def = static_cast<std::uint8_t>(reg == 0 ? 0 : branch_delay_exempt(lo) ? (0x80u | reg) : reg);
+    }
+};
+
+void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool &branch) {
+    Vu0Regs &r = *u.regs;
+    const unsigned dest = (w >> 21) & 15u, it = (w >> 16) & 15u, is = (w >> 11) & 15u, id = (w >> 6) & 15u;
+    const std::uint32_t ft = (w >> 16) & 31u, fs = (w >> 11) & 31u;
+    const std::int32_t imm11 = static_cast<std::int32_t>(w << 21) >> 21;
+    const auto clip_flags = [&]() { return u.pipe ? u.pipe->clip() : r.clip; };
+    const auto status_flags = [&]() { return u.pipe ? u.pipe->status() : r.status; };
+    const auto mac_flags_now = [&]() { return u.pipe ? u.pipe->mac() : r.mac; };
+    const auto branch_to = [&](std::uint32_t target) {
+        npc = target & u.code_mask;
+        branch = true;
+    };
+    const auto bvi = [&](unsigned k) -> std::uint16_t { return u.branch_vi ? u.branch_vi[k] : r.vi[k]; };
+    if ((w >> 25) == 0x40u) {
+        const unsigned funct = w & 63u;
+        if (funct < 0x3C) {
+            switch (funct) {
+            case 0x30: store_vi(r, id, r.vi[is] + r.vi[it]); break;
+            case 0x31: store_vi(r, id, r.vi[is] - r.vi[it]); break;
+            case 0x32: store_vi(r, it, r.vi[is] + static_cast<std::uint32_t>(static_cast<std::int32_t>(((w >> 6) & 31u) << 27) >> 27)); break;
+            case 0x34: store_vi(r, id, r.vi[is] & r.vi[it]); break;
+            case 0x35: store_vi(r, id, r.vi[is] | r.vi[it]); break;
+            default:
+                if (g_reported++ < 32) std::fprintf(stderr, "[vu] lower op 0x%08X at 0x%04X\n", w, pc);
+                break;
+            }
+            return;
+        }
+        const unsigned index = ((w >> 6) & 31u) * 4u + (funct & 3u);
+        const unsigned fsf = (w >> 21) & 3u, ftf = (w >> 23) & 3u;
+        switch (index) {
+        case 0x30: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.vf[fs].w[i]; break;
+        case 0x31: if (ft) { const Reg128 s = r.vf[fs]; for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = s.w[(i + 1) & 3]; } break;
+        case 0x34: {
+            const std::uint8_t *q = qword(u, r.vi[is]);
+            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = vu_ld32(q + i * 4);
+            store_vi(r, is, r.vi[is] + 1u);
+            break;
+        }
+        case 0x35: {
+            std::uint8_t *q = qword(u, r.vi[it]);
+            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) vu_st32(q + i * 4, r.vf[fs].w[i]);
+            store_vi(r, it, r.vi[it] + 1u);
+            break;
+        }
+        case 0x36: {
+            store_vi(r, is, r.vi[is] - 1u);
+            const std::uint8_t *q = qword(u, r.vi[is]);
+            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = vu_ld32(q + i * 4);
+            break;
+        }
+        case 0x37: {
+            store_vi(r, it, r.vi[it] - 1u);
+            std::uint8_t *q = qword(u, r.vi[it]);
+            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) vu_st32(q + i * 4, r.vf[fs].w[i]);
+            break;
+        }
+        case 0x38: {
+            const std::uint32_t before = u.pipe ? u.pipe->begin_q(r) : r.q;
+            vu::div(r, r.vf[fs].w[fsf], r.vf[ft].w[ftf]);
+            if (u.pipe) u.pipe->end_q(r, before, 7);
+            break;
+        }
+        case 0x39: {
+            const std::uint32_t before = u.pipe ? u.pipe->begin_q(r) : r.q;
+            vu::sqrt(r, r.vf[ft].w[ftf]);
+            if (u.pipe) u.pipe->end_q(r, before, 7);
+            break;
+        }
+        case 0x3A: {
+            const std::uint32_t before = u.pipe ? u.pipe->begin_q(r) : r.q;
+            vu::rsqrt(r, r.vf[fs].w[fsf], r.vf[ft].w[ftf]);
+            if (u.pipe) u.pipe->end_q(r, before, 13);
+            break;
+        }
+        case 0x3B: if (u.pipe) u.pipe->flush_q(r); break;
+        case 0x3C: store_vi(r, it, r.vf[fs].w[fsf]); break;
+        case 0x3D: if (ft) { const std::uint32_t v = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(r.vi[is]))); for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = v; } break;
+        case 0x3E: {
+            const std::uint8_t *q = qword(u, r.vi[is]);
+            for (int i = 0; i < 4; ++i)
+                if (dest & (8u >> i)) {
+                    const std::uint16_t v = static_cast<std::uint16_t>(vu_ld16(q + i * 4));
+                    store_vi(r, it, v);
+                    break;
+                }
+            break;
+        }
+        case 0x3F: {
+            std::uint8_t *q = qword(u, r.vi[is]);
+            const std::uint32_t v = r.vi[it];
+            for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) vu_st32(q + i * 4, v);
+            break;
+        }
+        case 0x40:
+            r.r = vu::rand_next(r.r);
+            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.r | fp::kOne;
+            break;
+        case 0x41: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = (r.r & 0x7FFFFFu) | fp::kOne; break;
+        case 0x42: r.r = r.vf[fs].w[fsf] & 0x7FFFFFu; break;
+        case 0x43: r.r = (r.r ^ r.vf[fs].w[fsf]) & 0x7FFFFFu; break;
+        case 0x64: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.p; break;
+        // g_top and g_itop are VU1's, set by the VIF1 on the thread that runs VU1; VU0 (run from the EE thread) has no TOP and its own
+        // ITOP in the VIF0. Sharing them lost VU1 its TOP whenever the VIF0 started a program, and gave VU0 whatever VU1 had latched.
+        case 0x68: store_vi(r, it, u.code == g_vu1_code ? g_top : 0u); break;
+        case 0x69: store_vi(r, it, u.code == g_vu1_code ? g_itop : vif::itop(0)); break;
+        case 0x6C: xgkick(u, r.vi[is]); break;
+        case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
+            vuops::efu(r, index, fs, fsf);
+            break;
+        case 0x7B: break;
+        default:
+            if (g_reported++ < 32) std::fprintf(stderr, "[vu] lower special 0x%X (0x%08X) at 0x%04X\n", index, w, pc);
+            break;
+        }
+        return;
+    }
+    const std::uint32_t target = pc + 8u + static_cast<std::uint32_t>(imm11) * 8u;
+    switch (w >> 25) {
+    case 0x00: {
+        const std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = vu_ld32(q + i * 4);
+        break;
+    }
+    case 0x01: {
+        std::uint8_t *q = qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
+        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) vu_st32(q + i * 4, r.vf[fs].w[i]);
+        break;
+    }
+    case 0x04: {
+        const std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        for (int i = 0; i < 4; ++i)
+            if (dest & (8u >> i)) {
+                const std::uint16_t v = static_cast<std::uint16_t>(vu_ld16(q + i * 4));
+                store_vi(r, it, v);
+                break;
+            }
+        break;
+    }
+    case 0x05: {
+        std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        const std::uint32_t v = r.vi[it];
+        for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) vu_st32(q + i * 4, v);
+        break;
+    }
+    case 0x08: store_vi(r, it, r.vi[is] + (((w >> 10) & 0x7800u) | (w & 0x7FFu))); break;
+    case 0x09: store_vi(r, it, r.vi[is] - (((w >> 10) & 0x7800u) | (w & 0x7FFu))); break;
+    case 0x10: store_vi(r, 1, (clip_flags() & 0xFFFFFFu) == (w & 0xFFFFFFu) ? 1u : 0u); break;
+    case 0x11:
+        r.clip = w & 0xFFFFFFu;
+        if (u.pipe) u.pipe->set_clip(r.clip, u.pipe->t - 4u);
+        break;
+    case 0x12: store_vi(r, 1, (clip_flags() & w & 0xFFFFFFu) ? 1u : 0u); break;
+    case 0x13: store_vi(r, 1, ((clip_flags() | w) & 0xFFFFFFu) == 0xFFFFFFu ? 1u : 0u); break;
+    case 0x14: store_vi(r, it, (status_flags() & 0xFFFu) == ((((w >> 10) & 0x800u) | (w & 0x7FFu))) ? 1u : 0u); break;
+    case 0x15:
+        if (u.pipe) {
+            u.fsset = static_cast<std::int32_t>((((w >> 10) & 0x800u) | (w & 0x7FFu)) & 0xFC0u);
+            break;
+        }
+        r.status = (status_flags() & 0x3Fu) | ((((w >> 10) & 0x800u) | (w & 0x7FFu)) & 0xFC0u);
+        break;
+    case 0x16: store_vi(r, it, status_flags() & (((w >> 10) & 0x800u) | (w & 0x7FFu))); break;
+    case 0x17: store_vi(r, it, (status_flags() & 0xFFFu) | (((w >> 10) & 0x800u) | (w & 0x7FFu))); break;
+    case 0x18: store_vi(r, it, (mac_flags_now() & 0xFFFFu) == r.vi[is] ? 1u : 0u); break;
+    case 0x1A: store_vi(r, it, mac_flags_now() & r.vi[is]); break;
+    case 0x1B: store_vi(r, it, (mac_flags_now() & 0xFFFFu) | r.vi[is]); break;
+    case 0x1C: store_vi(r, it, clip_flags() & 0xFFFu); break;
+    case 0x20: branch_to(target); break;
+    case 0x21: store_vi(r, it, (pc + 16u) / 8u); branch_to(target); break;
+    case 0x24: branch_to(static_cast<std::uint32_t>(r.vi[is]) * 8u); break;
+    case 0x25: { const std::uint32_t t = static_cast<std::uint32_t>(r.vi[is]) * 8u; store_vi(r, it, (pc + 16u) / 8u); branch_to(t); break; }
+    case 0x28: if (bvi(is) == bvi(it)) branch_to(target); break;
+    case 0x29: if (bvi(is) != bvi(it)) branch_to(target); break;
+    case 0x2C: if (static_cast<std::int16_t>(bvi(is)) < 0) branch_to(target); break;
+    case 0x2D: if (static_cast<std::int16_t>(bvi(is)) > 0) branch_to(target); break;
+    case 0x2E: if (static_cast<std::int16_t>(bvi(is)) <= 0) branch_to(target); break;
+    case 0x2F: if (static_cast<std::int16_t>(bvi(is)) >= 0) branch_to(target); break;
+    default:
+        if (g_reported++ < 32) std::fprintf(stderr, "[vu] lower 0x%08X at 0x%04X\n", w, pc);
+        break;
+    }
+}
+
+}
+
+void reset() {
+    if (gs::queue::vu_runs() && !gs::queue::on_vu()) {
+        gs::queue::vu().post(gs::queue::kVuReset, 0, 0, nullptr, 0);
+        return;
+    }
+    floats1();
+    std::memset(&g_vu1, 0, sizeof g_vu1);
+    g_vu1.vf[0].w[3] = fp::kOne;
+    g_top = g_itop = 0;
+}
+
+Vu0Regs &regs(int unit) { return unit ? g_vu1 : g_cpu.vu0; }
+
+#if defined(PS2_VU_DOUBLE)
+// VU1's float registers as doubles between two fast programs (vu_ops.hpp).
+double g_wide1[33][4];
+bool g_wide1_on = false;
+void widen1(Vu0Regs &r) {
+    for (int reg = 0; reg < 32; ++reg)
+        for (int lane = 0; lane < 4; ++lane) g_wide1[reg][lane] = r.vf[reg].f[lane];
+    for (int lane = 0; lane < 4; ++lane) g_wide1[32][lane] = r.acc.f[lane];
+    g_wide1_on = true;
+}
+void narrow1(Vu0Regs &r) {
+    for (int reg = 1; reg < 32; ++reg)
+        for (int lane = 0; lane < 4; ++lane) vufast::put(r.vf[reg].f[lane], g_wide1[reg][lane]);
+    for (int lane = 0; lane < 4; ++lane) vufast::put(r.acc.f[lane], g_wide1[32][lane]);
+    g_wide1_on = false;
+}
+void floats1() {
+    if (g_wide1_on) narrow1(g_vu1);
+}
+#endif
+
+std::uint32_t tpc(int unit) { return regs(unit).tpc; }
+
+void set_tops(std::uint32_t top, std::uint32_t itop) {
+    g_top = top;
+    g_itop = itop;
+}
+
+void run_fast(int n, std::uint32_t address);
+
+std::unordered_map<std::uint64_t, ProgramFn> g_programs;
+std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
+void run_reference(int n, std::uint32_t address);
+// A program seen at an entry before: the instruction pairs it can reach (as runs of addresses) and their code. When the code is
+// uploaded again and those pairs hold the same code, reachable() would find the same pairs and program_key() the same key.
+struct Candidate {
+    std::vector<std::uint32_t> runs;
+    std::vector<std::uint8_t> code;
+    std::uint64_t pages = 0;        // the 256-byte pages of code memory its runs lie in (VU1: 64 of them)
+    std::uint32_t fingerprint = 0;  // of the code at its entry (entry_fingerprint): which candidates are worth comparing
+    std::uint64_t key = 0;
+    ProgramFn function = nullptr;
+    ProgramFn fallback = nullptr;  // function is a NativeBody's: the compiled program it stands for
+    ProgramFn jit = nullptr;
+};
+
+// A few words of the code behind an entry, hashed: programs that differ there need no comparing.
+std::uint32_t entry_fingerprint(const std::uint8_t *unit_code, std::uint32_t mask, std::uint32_t entry) {
+    std::uint32_t h = 0x811C9DC5u;
+    for (std::uint32_t i = 0; i < 32; ++i) {
+        std::uint32_t w;
+        std::memcpy(&w, unit_code + ((entry + i * 20u) & mask & ~3u), 4);
+        h = ((h ^ w) << 13 | (h ^ w) >> 19) * 5u + 0xE6546B64u;
+    }
+    return h;
+}
+
+std::uint64_t pages_of(const std::vector<std::uint32_t> &runs) {
+    std::uint64_t pages = 0;
+    for (std::size_t i = 0; i + 1 < runs.size(); i += 2)
+        for (std::uint32_t p = runs[i] >> 8; p <= (runs[i] + runs[i + 1] - 1) >> 8; ++p) pages |= 1ull << (p & 63u);
+    return pages;
+}
+
+bool candidate_matches(const Candidate &c, const std::uint8_t *unit_code) {
+    const std::uint8_t *code = c.code.data();
+    for (std::size_t i = 0; i < c.runs.size(); i += 2) {
+        if (std::memcmp(unit_code + c.runs[i], code, c.runs[i + 1]) != 0) return false;
+        code += c.runs[i + 1];
+    }
+    return true;
+}
+
+Candidate make_candidate(std::vector<std::uint32_t> pcs, const std::uint8_t *unit_code) {
+    std::sort(pcs.begin(), pcs.end());
+    Candidate c;
+    for (std::uint32_t pc : pcs) {
+        if (!c.runs.empty() && c.runs[c.runs.size() - 2] + c.runs.back() == pc) c.runs.back() += 8;
+        else {
+            c.runs.push_back(pc);
+            c.runs.push_back(8);
+        }
+        c.code.insert(c.code.end(), unit_code + pc, unit_code + pc + 8);
+    }
+    c.pages = pages_of(c.runs);
+    return c;
+}
+
+struct Vu0Entry {
+    std::uint32_t generation = 0;
+    std::uint64_t key = 0;
+    ProgramFn function = nullptr;
+    std::vector<Candidate> candidates;  // the programs seen at this entry (only their keys are used: the function is looked up again)
+    std::uint32_t next = 0;
+};
+Vu0Entry g_vu0_entries[512];
+std::unordered_set<std::uint64_t> g_vu0_rejected;
+std::uint64_t g_vu0_compiled = 0, g_vu0_interpreted = 0, g_vu0_checked = 0, g_vu0_mismatches = 0;
+
+ProgramFn lookup_vu0(std::uint32_t address) {
+    address &= 4095u;
+    Vu0Entry &e = g_vu0_entries[address >> 3];
+    if (e.generation == g_generation[0]) return e.function;
+    e.generation = g_generation[0];
+    // A game that uploads its VU0 code again and again (Silent Hill 2, several times a frame) finds the key of a program it ran before
+    // by comparing the code of that program's pairs instead of walking the code and hashing it again (with two allocations).
+    const Candidate *known = nullptr;
+    for (const Candidate &c : e.candidates)
+        if (candidate_matches(c, g_vu0_code)) {
+            known = &c;
+            break;
+        }
+    if (known) {
+        e.key = known->key;
+    } else {
+        std::vector<std::uint32_t> pcs = reachable(g_vu0_code, 4095u, address);
+        e.key = program_key(g_vu0_code, pcs, address);
+        Candidate c = make_candidate(std::move(pcs), g_vu0_code);
+        c.key = e.key;
+        if (e.candidates.size() < 4) e.candidates.push_back(std::move(c));
+        else e.candidates[e.next++ % 4] = std::move(c);
+    }
+    const auto it = g_vu0_programs.find(e.key);
+    e.function = it == g_vu0_programs.end() || g_vu0_rejected.count(e.key) ? nullptr : it->second;
+    static const std::string record = ps2::os::env("PS2_VU0_RECORD");
+    // Each program is looked for on disk once per run: a window run records by default, and a game that uploads its VU0 code often
+    // (Silent Hill 2) asked the file system on every upload, about 14 % of the emulation thread on Windows. A known
+    // program (same key, same entry) was handled when it was first seen.
+    static std::unordered_set<std::string> recorded;
+    if (!known && !e.function && !record.empty()) {
+        char name[64];
+        std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(e.key), address);
+        if (recorded.insert(name).second) {
+            const auto path = ps2::os::path(record) / name;
+            if (!std::filesystem::exists(path)) {
+                std::filesystem::create_directories(ps2::os::path(record));
+                std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(g_vu0_code), 4096);
+            }
+        }
+    }
+    return e.function;
+}
+
+std::uint64_t vu0_key(std::uint32_t entry) {
+    lookup_vu0(entry);
+    return g_vu0_entries[(entry & 4095u) >> 3].key;
+}
+
+std::uint64_t g_vu0_restarts = 0;
+
+void vu0_restart(std::uint32_t entry) {
+    if (++g_vu0_restarts == 1 || g_vu0_restarts % 100000 == 0)
+        std::fprintf(stderr, "[vu0] a compiled program at %04X called code it does not know; ran it in the interpreter (%llu times)\n", entry & 4095u,
+                     static_cast<unsigned long long>(g_vu0_restarts));
+    run_reference(0, entry);
+}
+
+// The interpreter's VU0 calls (JALR): where they go is recorded as a program of its own (PS2_VU0_RECORD), so the next build compiles the
+// subroutine into the program that calls it (vurecomp_gen.cpp, vu0_calls).
+void note_vu0_call(std::uint32_t target) {
+    static const bool recording = !ps2::os::env("PS2_VU0_RECORD").empty();
+    if (recording) lookup_vu0(target);
+}
+
+bool same_vu0_regs(const Vu0Regs &a, const Vu0Regs &b) {
+    // Compare architectural state, excluding compiler/ABI-dependent padding.
+    return std::memcmp(a.vf, b.vf, sizeof a.vf) == 0 && std::memcmp(&a.acc, &b.acc, sizeof a.acc) == 0 &&
+           std::memcmp(a.vi, b.vi, sizeof a.vi) == 0 && a.q == b.q && a.p == b.p && a.i == b.i && a.r == b.r &&
+           a.mac == b.mac && a.status == b.status && a.clip == b.clip && a.cmsar0 == b.cmsar0 && a.tpc == b.tpc;
+}
+
+bool stopped() { return ps2::halted(); }
+
+bool run_compiled_vu0(std::uint32_t address) {
+    const ProgramFn fn = lookup_vu0(address);
+    static const bool interpret_only = std::getenv("PS2_VU0_INTERPRET") != nullptr;
+    if (!fn || interpret_only) return false;
+    static const bool verify = std::getenv("PS2_VU0_VERIFY") != nullptr;
+    if (!verify) { fn(g_cpu.vu0, g_vu0_mem); return true; }
+    // Both executions start from identical state. Retain the exact result on a
+    // mismatch and blacklist the program, so verification never installs bad state.
+    const Vu0Regs before = g_cpu.vu0;
+    std::uint8_t memory[4096], after_memory[4096];
+    std::memcpy(memory, g_vu0_mem, sizeof memory);
+    fn(g_cpu.vu0, g_vu0_mem);
+    const Vu0Regs after = g_cpu.vu0;
+    std::memcpy(after_memory, g_vu0_mem, sizeof after_memory);
+    g_cpu.vu0 = before;
+    std::memcpy(g_vu0_mem, memory, sizeof memory);
+    run_reference(0, address);
+    auto &checked = g_vu0_checked;
+    auto &mismatches = g_vu0_mismatches;
+    ++checked;
+    const bool registers_match = same_vu0_regs(after, g_cpu.vu0);
+    if (!registers_match || std::memcmp(after_memory, g_vu0_mem, sizeof after_memory)) {
+        ++mismatches;
+        Vu0Entry &e = g_vu0_entries[(address & 4095u) >> 3];
+        std::fprintf(stderr, "[vu0-check] key %016llX entry %04X mismatch: regs %d mem %d; using reference\n",
+                     static_cast<unsigned long long>(e.key), address,
+                     !registers_match,
+                     std::memcmp(after_memory, g_vu0_mem, sizeof after_memory) != 0);
+        g_vu0_rejected.insert(e.key);
+        for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+    }
+    if (checked == 1 || checked % 10000 == 0)
+        std::fprintf(stderr, "[vu0-check-summary] %llu calls, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
+    return true;
+}
+
+
+struct EntryCache {
+    std::uint32_t generation = 0;
+    std::uint64_t pages = 0;  // of the program found last (Candidate::pages); 0: not known
+    std::uint64_t key = 0;
+    ProgramFn function = nullptr;
+    ProgramFn fallback = nullptr;  // (Candidate::fallback)
+    ProgramFn jit = nullptr;
+    std::vector<Candidate> candidates;
+    std::uint32_t next = 0;
+};
+
+std::unordered_map<std::uint64_t, ProgramFn> g_jit_programs;
+std::vector<std::uint32_t> *g_kick_log = nullptr;
+std::int64_t *g_capture = nullptr;
+
+ProgramFn jit_program(std::uint64_t key, std::uint32_t address) {
+    const auto it = g_jit_programs.find(key);
+    if (it != g_jit_programs.end()) return it->second;
+    const ProgramFn fn = jit::compile(g_vu1_code, address & 16383u);
+    g_jit_programs[key] = fn;
+    return fn;
+}
+EntryCache g_entries[2048];
+
+std::uint64_t g_code_generation[2] = {1, 1};  // counts the changes of each unit's code (PS2_VU_STATS)
+
+// When each 256-byte page of VU1's code last changed (a value of g_generation[1]). A game that loads a small program
+// for every material (Tekken 5: a few hundred uploads a frame over the same addresses) changes a few pages each time:
+// an entry whose program lies in other pages is still what it was (lookup).
+std::uint32_t g_page_changed[64];
+
+void code_changed(int unit, std::uint32_t first, std::uint32_t last) {
+    ++g_code_generation[unit & 1];
+    g_scan[unit & 1] = true;
+    ++g_generation[unit & 1];
+    if (unit & 1)
+        for (std::uint32_t p = (first & 16383u) >> 8; p <= (last & 16383u) >> 8; ++p) g_page_changed[p] = g_generation[1];
+}
+
+void code_changed(int unit) { code_changed(unit, 0, 16383); }
+
+std::vector<NativeBody> g_bodies;
+ProgramFn g_fallback = nullptr;
+
+std::uint32_t body_hash(const std::uint8_t *code, const std::uint32_t (*ranges)[2]) {
+    std::uint32_t h = 0x811C9DC5u;
+    for (int k = 0; k < 4 && ranges[k][1]; ++k)
+        for (std::uint32_t i = 0; i < ranges[k][1]; ++i) h = (h ^ code[(ranges[k][0] + i) & 16383u]) * 0x01000193u;
+    return h;
+}
+
+ProgramFn native_fallback() { return g_fallback; }
+
+void register_native_bodies(const NativeBody *bodies, std::uint32_t count) {
+    g_bodies.insert(g_bodies.end(), bodies, bodies + count);
+    for (EntryCache &e : g_entries) {  // (what was found before is looked at again)
+        e.generation = 0;
+        e.pages = 0;
+        e.candidates.clear();
+        e.next = 0;
+    }
+}
+
+void register_programs(const Program *programs, std::uint32_t count) {
+    for (std::uint32_t i = 0; i < count; ++i)
+        if (programs[i].function) (programs[i].unit == 0 ? g_vu0_programs : g_programs)[programs[i].key] = programs[i].function;
+    for (Vu0Entry &entry : g_vu0_entries) entry.generation = 0;
+    if (count > 0) std::fprintf(stderr, "[vu1] Statically registered %u compiled vector programs\n", count);
+}
+
+// Programs the background thread compiled and loaded (vu_live.cpp) join the table of built-in ones. A program the build knew keeps
+// its built-in code. What lookup() remembered is thrown away so that programs that were unknown are looked at again.
+void install_live() {
+    for (const Program &p : live::take()) g_programs.emplace(p.key, p.function);
+    for (EntryCache &e : g_entries) {
+        e.generation = 0;
+        e.pages = 0;
+        e.candidates.clear();
+        e.next = 0;
+    }
+}
+
+void kick(int unit, std::uint32_t address) {
+    // PS2_SKIP_KICK=1: what the programs kick is dropped (they run, nothing of theirs is drawn), for measuring
+    static const bool skip_kick = std::getenv("PS2_SKIP_KICK") != nullptr;
+    if (skip_kick) return;
+    if (g_kick_log && unit == 1) g_kick_log->push_back(address);
+    Unit u = unit_of(unit);
+    const spans::Span span(spans::kKick);
+    xgkick(u, address);
+}
+
+static void current_program(std::uint32_t &entry, std::uint64_t &key, bool &compiled) {
+    entry = g_trace_vu1_pc & 16383u;
+    const EntryCache &e = g_entries[entry >> 3];
+    key = e.key;
+    compiled = e.function != nullptr;
+}
+
+// The GIF tags a kick at `address` walks through, as the console's GIF reads them (the same walk as xgkick's), up to ten, one line each.
+std::string describe_packet(std::uint32_t address) {
+    constexpr std::uint32_t qwords = 1024;
+    std::string out;
+    std::uint32_t q = address & (qwords - 1), count = 0;
+    for (int i = 0; i < 10 && count < qwords; ++i) {
+        const std::uint8_t *tagp = g_vu1_mem + q * 16;
+        const std::uint64_t lo = vu_ld32(tagp) | (static_cast<std::uint64_t>(vu_ld32(tagp + 4)) << 32), hi = vu_ld32(tagp + 8) | (static_cast<std::uint64_t>(vu_ld32(tagp + 12)) << 32);
+        const std::uint32_t nloop = static_cast<std::uint32_t>(lo) & 0x7FFFu, flg = static_cast<std::uint32_t>(lo >> 58) & 3u;
+        const bool eop = (lo >> 15) & 1u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(lo >> 60) & 0xFu;
+        if (!nreg) nreg = 16;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        const std::uint32_t at = q;
+        ++count;
+        const std::uint32_t take = std::min(body, qwords - count);
+        count += take;
+        q = (q + 1 + take) & (qwords - 1);
+        char line[220];
+        std::snprintf(line, sizeof line, "[vu1]   tag at 0x%03X: %016llX %016llX  NLOOP %u EOP %u FLG %u NREG %u, %u data qwords, next tag at 0x%03X%s\n", at,
+                      static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo), nloop, eop ? 1u : 0u, flg, nreg, body, q, take < body ? " (past the end of the memory)" : "");
+        out += line;
+        if (eop) return out;
+    }
+    out += "[vu1]   (no tag with EOP 1 in the first ten)\n";
+    return out;
+}
+
+std::uint64_t runaway_kicks() { return g_runaway_total; }
+
+void runaway_summary() {
+    if (!g_runaway_total) return;
+    RunawayRow sorted[kRunawayRows];
+    std::copy(g_runaway_rows, g_runaway_rows + g_runaway_used, sorted);
+    std::sort(sorted, sorted + g_runaway_used, [](const RunawayRow &a, const RunawayRow &b) { return a.count > b.count; });
+    std::fprintf(stderr, "[vu1] %llu XGKICK packets without an end, from %u different (program, address) pairs%s; the most frequent:\n", static_cast<unsigned long long>(g_runaway_total),
+                 g_runaway_used, g_runaway_other ? " and more" : "");
+    for (std::uint32_t i = 0; i < g_runaway_used && i < 6; ++i)
+        std::fprintf(stderr, "[vu1]   %llu times: program at entry 0x%04X (key %016llX, %s) kicked at 0x%03X\n", static_cast<unsigned long long>(sorted[i].count), sorted[i].entry,
+                     static_cast<unsigned long long>(sorted[i].key), sorted[i].compiled ? "compiled" : "interpreted", sorted[i].address);
+}
+
+std::uint32_t top() { return g_top; }
+std::uint32_t itop() { return g_itop; }
+std::uint32_t itop(int unit) { return unit == 0 ? vif::itop(0) : g_itop; }
+
+ProgramFn lookup(std::uint32_t address);
+
+std::atomic<std::uint64_t> g_interpreted_calls{0};
+
+std::uint64_t interpreted_calls() { return g_interpreted_calls.load(std::memory_order_relaxed); }
+
+void check_jit(ProgramFn compiled, ProgramFn jit) {
+    static std::uint64_t calls = 0, escapes = 0, mismatches = 0;
+    static std::uint8_t before_mem[16384], jit_mem[16384];
+    floats1();
+    const Vu0Regs before = g_vu1;
+    std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
+    std::vector<std::uint32_t> jit_kicks, kicks;
+    jit::g_dry = true;
+    jit::g_escape = -1;
+    jit::g_kicks = &jit_kicks;
+    jit(g_vu1, g_vu1_mem);
+    jit::g_dry = false;
+    const std::int64_t jit_escape = jit::g_escape;
+    const Vu0Regs after = g_vu1;
+    std::memcpy(jit_mem, g_vu1_mem, sizeof jit_mem);
+    g_vu1 = before;
+    std::memcpy(g_vu1_mem, before_mem, sizeof before_mem);
+    std::int64_t escape = -1;
+    g_kick_log = &kicks;
+    g_capture = &escape;
+    compiled(g_vu1, g_vu1_mem);
+    g_capture = nullptr;
+    g_kick_log = nullptr;
+    ++calls;
+    if (escape >= 0) ++escapes;
+    if (escape != jit_escape || std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0 || kicks != jit_kicks) {
+        if (++mismatches <= 10) {
+            int vf = -1;
+            for (int i = 0; i < 32 && vf < 0; ++i)
+                if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) vf = i;
+            std::fprintf(stderr, "[jit] mismatch at tpc 0x%X escape %lld/%lld: vf%d acc %d vi %d q/p/i/r %d flags %d mem %d kicks %zu/%zu\n", before.tpc, static_cast<long long>(jit_escape), static_cast<long long>(escape), vf,
+                         std::memcmp(&after.acc, &g_vu1.acc, 16) != 0, std::memcmp(after.vi, g_vu1.vi, sizeof after.vi) != 0,
+                         after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
+                         after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip,
+                         std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0, jit_kicks.size(), kicks.size());
+        }
+    }
+    if (calls % 2000 == 0)
+        std::fprintf(stderr, "[jit] checked %llu calls, %llu mismatches, %llu through the interpreter\n", static_cast<unsigned long long>(calls),
+                     static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(escapes));
+    if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
+}
+
+void run_entry(int unit, std::uint32_t pc);
+
+bool g_chaining = false;
+std::int64_t g_chained = -1;
+std::uint64_t g_last_key = 0;
+
+ProgramFn lookup(std::uint32_t address);
+
+bool has_program(std::uint32_t pc) { return lookup(pc) != nullptr; }
+ProgramFn program_at(std::uint32_t pc) { return lookup(pc); }
+std::uint64_t key_at(std::uint32_t pc) {
+    (void)lookup(pc);
+    return g_entries[(pc & 16383u) >> 3].key;
+}
+Vu0Regs &regs1() { return g_vu1; }
+std::uint32_t g_runs1 = 0;
+std::uint32_t code_generation1() { return g_generation[1]; }
+std::uint32_t runs1() { return g_runs1; }
+void ran1() { ++g_runs1; }
+
+bool call_program(std::uint32_t pc, std::uint32_t back) {
+    ++g_runs1;
+    const ProgramFn fn = lookup(pc);
+    g_fallback = g_entries[(pc & 16383u) >> 3].fallback;
+    g_trace_vu1_pc = pc;
+    fn(g_vu1, g_vu1_mem);
+    if (g_chained != static_cast<std::int64_t>(back)) return false;
+    g_chained = -1;
+    return true;
+}
+
+extern std::uint32_t g_runs1;
+void interpret(int unit, std::uint32_t pc) {
+    if (unit == 1 && g_capture) {
+        *g_capture = pc;
+        return;
+    }
+    if (unit != 1) {
+        run_reference(unit, pc);
+        return;
+    }
+    if (g_chaining) {
+        g_chained = pc;
+        return;
+    }
+    g_chaining = true;
+    // The plain case (no checking, timing, counting or tracing switch, no JIT) goes straight to the program the entry cache already knows:
+    // what run_entry and lookup would do for it, without their set-up. Anything else (a new program, a changed code memory, a program
+    // that is not compiled) takes the long way.
+    static const bool plain = std::getenv("PS2_VU_INTERPRET") == nullptr && std::getenv("PS2_VU_COUNT") == nullptr && std::getenv("PS2_VU_CHECK") == nullptr &&
+                              std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && jit::mode() == 0;
+    for (;;) {
+        ++g_runs1;
+        if (plain && !live::ready()) {
+            const EntryCache &e = g_entries[(pc & 16383u) >> 3];
+            if (e.generation == g_generation[1] && e.function) {
+                g_trace_vu1_pc = pc;
+                g_fallback = e.fallback;
+                e.function(g_vu1, g_vu1_mem);
+            } else {
+                run_entry(1, pc);
+            }
+        } else {
+            run_entry(1, pc);
+        }
+        if (g_chained < 0) break;
+        pc = static_cast<std::uint32_t>(g_chained);
+        g_chained = -1;
+    }
+    g_chaining = false;
+}
+
+// PS2_VU_TIME=1: the time stamp counter ticks spent in each compiled vector program, printed when the runner ends (a headless
+// run of N frames from a state: the same work every time, so two builds can be compared program by program).
+std::uint64_t time_stamp() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#else
+    return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+struct TimeRow {
+    std::uint64_t calls = 0, ticks = 0;
+};
+
+std::unordered_map<std::uint64_t, TimeRow> &time_rows() {
+    static std::unordered_map<std::uint64_t, TimeRow> rows;
+    return rows;
+}
+
+std::chrono::steady_clock::time_point &time_start() {
+    static std::chrono::steady_clock::time_point start;
+    return start;
+}
+std::uint64_t &time_first_stamp() {
+    static std::uint64_t v = 0;
+    return v;
+}
+std::uint64_t &time_last_stamp() {
+    static std::uint64_t v = 0;
+    return v;
+}
+
+void time_report() {
+    time_last_stamp() = time_stamp();
+    std::uint64_t calls = 0, ticks = 0;
+    std::vector<std::pair<std::uint64_t, TimeRow>> sorted(time_rows().begin(), time_rows().end());
+    for (const auto &[k, row] : sorted) {
+        calls += row.calls;
+        ticks += row.ticks;
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second.ticks > b.second.ticks; });
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start()).count();
+    std::fprintf(stderr, "[vu-time] %zu programs, %llu calls, %llu ticks in compiled programs (%.3f ticks per nanosecond of run time)\n", sorted.size(), static_cast<unsigned long long>(calls),
+                 static_cast<unsigned long long>(ticks), static_cast<double>(time_first_stamp()) > 0 ? static_cast<double>(time_last_stamp() - time_first_stamp()) / (seconds * 1e9) : 0.0);
+    static const std::size_t rows = std::max<long>(12, std::atol(std::getenv("PS2_VU_TIME")));  // PS2_VU_TIME=1 lists 12 programs, PS2_VU_TIME=9999 all of them
+    for (std::size_t i = 0; i < sorted.size() && i < rows; ++i)
+        std::fprintf(stderr, "[vu-time] %016llX calls %llu ticks %llu (%llu per call)\n", static_cast<unsigned long long>(sorted[i].first),
+                     static_cast<unsigned long long>(sorted[i].second.calls), static_cast<unsigned long long>(sorted[i].second.ticks),
+                     static_cast<unsigned long long>(sorted[i].second.ticks / std::max<std::uint64_t>(1, sorted[i].second.calls)));
+}
+
+void time_note(std::uint64_t key, std::uint64_t ticks) {
+    static const bool registered = (std::atexit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
+    (void)registered;
+    TimeRow &row = time_rows()[key];
+    ++row.calls;
+    row.ticks += ticks;
+}
+
+extern std::uint32_t g_runs1;
+void run_entry(int unit, std::uint32_t pc) {
+    if (unit == 1) g_trace_vu1_pc = pc;
+    if (unit == 1) ++g_runs1;
+    if (unit == 1) { static const bool log_runs = std::getenv("PS2_TRACE_VU1RUN") != nullptr; if (log_runs) std::fprintf(stderr, "[vu1-run] pc %X\n", pc); }
+    // Compiled programs are the default; retain an interpreter override for
+    // differential checks and diagnosing newly recorded programs.
+    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
+    static const bool count = std::getenv("PS2_VU_COUNT") != nullptr;
+    static std::uint64_t compiled = 0, interpreted = 0;
+    static std::unordered_map<std::uint32_t, std::uint64_t> misses;
+    if (unit == 1 && !interpret_only) {
+        if (live::ready()) install_live();
+        const ProgramFn fn = lookup(pc);
+        g_fallback = g_entries[(pc & 16383u) >> 3].fallback;
+        if (fn) {
+            ++compiled;
+            const ProgramFn jit = g_entries[(pc & 16383u) >> 3].jit;
+            static std::uint64_t sampled = 0;
+            static const bool check_vs_interpreter = std::getenv("PS2_VU_CHECK") != nullptr;
+            static bool checking = false;
+            if (check_vs_interpreter && !checking && ++sampled % 64 == 0) {
+                // The interpreter is the reference: run the compiled function
+                // and, from the same state, the interpreter, and report the
+                // first registers or memory they disagree on.
+                static std::uint64_t checked = 0, mismatches = 0;
+                static std::uint8_t before_mem[16384], run_mem[16384];
+                floats1();
+    const Vu0Regs before = g_vu1;
+                std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
+                std::int64_t escape = -1;
+                const std::uint64_t key = program_key(g_vu1_code, reachable(g_vu1_code, 16383u, pc & 16383u), pc & 16383u);
+                g_capture = &escape;
+                fn(g_vu1, g_vu1_mem);
+                g_capture = nullptr;
+                const Vu0Regs after = g_vu1;
+                std::memcpy(run_mem, g_vu1_mem, sizeof run_mem);
+                g_vu1 = before;
+                std::memcpy(g_vu1_mem, before_mem, sizeof g_vu1_mem);
+                // The reference is the interpreter loop itself: interpret()
+                // would only queue the entry while a chain is running.
+                checking = true;
+                g_reference_dry = true;
+                run_fast(1, pc);
+                g_reference_dry = false;
+                checking = false;
+                if (escape < 0 && (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0)) {
+                    if (++mismatches <= 20) {
+                        int vf = -1;
+                        for (int i = 0; i < 32 && vf < 0; ++i)
+                            if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) vf = i;
+                        int vi = -1;
+                        for (int i = 0; i < 16 && vi < 0; ++i)
+                            if (after.vi[i] != g_vu1.vi[i]) vi = i;
+                        std::uint32_t word = ~0u;
+                        for (int i = 0; i < 16384 && word == ~0u; ++i) word = run_mem[i] ^ g_vu1_mem[i] ? i : ~0u;
+                        std::fprintf(stderr, "[vu-check] key %016llX entry %04X call %llu: vf%d vi%d q/p/i/r %d flags %d mem %d\n", static_cast<unsigned long long>(key),
+                                     pc & 16383u, static_cast<unsigned long long>(checked), vf, vi,
+                                     after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
+                                     after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip, word == ~0u ? -1 : static_cast<int>(word));
+                    }
+                }
+                ++checked;
+                if (checked == 1 || checked % 100 == 0)
+                    std::fprintf(stderr, "[vu-check-summary] sampled %llu calls, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
+                g_vu1 = after;
+                std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
+                if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
+                return;
+            }
+            static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
+            if (timed) {
+                const std::uint64_t t0 = time_stamp();
+                fn(g_vu1, g_vu1_mem);
+                time_note(g_entries[(pc & 16383u) >> 3].key, time_stamp() - t0);
+                return;
+            }
+            if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
+            else fn(g_vu1, g_vu1_mem);
+            return;
+        }
+    }
+    if (unit == 1) g_interpreted_calls.fetch_add(1, std::memory_order_relaxed);
+    if (unit == 1 && !interpret_only && live::active()) live::note_call(g_entries[(pc & 16383u) >> 3].key);
+    if (count && unit == 1) {
+        ++misses[pc];
+        if (++interpreted % 5000 == 0) {
+            std::fprintf(stderr, "[vu1] compiled %llu interpreted %llu:", static_cast<unsigned long long>(compiled), static_cast<unsigned long long>(interpreted));
+            for (const auto &[a, n] : misses) std::fprintf(stderr, " %04X:%llu", a, static_cast<unsigned long long>(n));
+            std::fprintf(stderr, "\n");
+        }
+    }
+    run_fast(unit, pc);
+}
+
+ProgramFn lookup(std::uint32_t address) {
+    EntryCache &e = g_entries[(address & 16383u) >> 3];
+    g_last_key = 0;
+    if (e.generation == g_generation[1]) return e.function;
+    if (e.pages) {
+        // the code changed since, but not where this entry's program is
+        bool same = true;
+        for (std::uint64_t left = e.pages; left; left &= left - 1)
+            if (g_page_changed[std::countr_zero(left)] > e.generation) {
+                same = false;
+                break;
+            }
+        if (same) {
+            e.generation = g_generation[1];
+            return e.function;
+        }
+    }
+    e.generation = g_generation[1];
+    const std::uint32_t fingerprint = entry_fingerprint(g_vu1_code, 16383u, address & 16383u);
+    for (const Candidate &c : e.candidates)
+        if (c.fingerprint == fingerprint && candidate_matches(c, g_vu1_code)) {
+            e.function = c.function;
+            e.fallback = c.fallback;
+            e.jit = c.jit;
+            e.key = c.key;
+            e.pages = c.pages;
+            return e.function;
+        }
+    const std::vector<std::uint32_t> pcs = reachable(g_vu1_code, 16383u, address);
+    const std::uint64_t key = program_key(g_vu1_code, pcs, address & 16383u);
+    g_last_key = key;
+    e.key = key;
+    const auto it = g_programs.find(key);
+    e.function = it == g_programs.end() ? nullptr : it->second;
+    e.fallback = nullptr;
+    if (e.function)
+        for (const NativeBody &b : g_bodies)
+            if (b.entry == (address & 16383u) && body_hash(g_vu1_code, b.ranges) == b.hash) {
+                e.fallback = e.function;
+                e.function = b.function;
+                break;
+            }
+    e.jit = nullptr;
+    const int jit_mode = jit::mode();
+    if (jit_mode == 2 || (jit_mode >= 1 && !e.function)) e.function = jit_program(key, address);
+    else if (jit_mode == 3) e.jit = jit_program(key, address);
+    Candidate c = make_candidate(pcs, g_vu1_code);
+    c.key = key;
+    c.function = e.function;
+    c.fallback = e.fallback;
+    c.jit = e.jit;
+    c.fingerprint = fingerprint;
+    e.pages = c.pages;
+    if (e.candidates.size() < 32) e.candidates.push_back(std::move(c));
+    else e.candidates[e.next++ % 32] = std::move(c);
+    if (!e.function) live::unknown(key, address & 16383u, g_vu1_code);
+    static const std::string record = ps2::os::env("PS2_VU_RECORD");
+    if (!e.function && (!record.empty() || g_options.on_vu_program)) {
+        char name[64];
+        std::snprintf(name, sizeof name, "%016llX_%04X.bin", static_cast<unsigned long long>(key), address & 16383u);
+        if (g_options.on_vu_program) {
+            static std::unordered_set<std::string> reported;
+            if (reported.insert(name).second) g_options.on_vu_program(name, g_vu1_code, 16384);
+            return e.function;
+        }
+        const std::filesystem::path path = ps2::os::path(record) / name;
+        static std::unordered_set<std::string> recorded;  // once per program and run, as for VU0 (lookup_vu0)
+        if (recorded.insert(name).second && !std::filesystem::exists(path)) {
+            std::filesystem::create_directories(ps2::os::path(record));
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(g_vu1_code), 16384);
+        }
+    }
+    return e.function;
+}
+
+void run_fast(int n, std::uint32_t address) {
+    if (n == 1) floats1();
+    Unit u = unit_of(n);
+    Vu0Regs &r = *u.regs;
+    if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
+    const bool flags = g_flags_used[n], clock = g_clock_used[n];
+    Decoded *cache = g_decoded[n];
+    vuops::FlagPipe pipe;
+    pipe.start(r);
+    u.pipe = &pipe;
+    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
+    bool ending = false;
+    UpperOut out;
+    static std::uint64_t total = 0, calls = 0;
+    static const bool count = std::getenv("PS2_VU_COUNT") != nullptr;
+    static const bool record_jumps = !ps2::os::env("PS2_VU_RECORD").empty() || static_cast<bool>(g_options.on_vu_program);
+    if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
+    BranchView view;
+    // PS2_VU_STATS=<folder>: what VU1 runs, for finding the programs worth replacing: per start address and code (a CRC of the
+    // 16 KiB) the calls and instructions, each instruction's count, and the code itself as <folder>/<address>_<crc>.bin; the
+    // table goes to <folder>/stats.txt when the run ends.
+    struct Stat {
+        std::uint64_t calls = 0, steps = 0;
+        std::vector<std::uint32_t> hits = std::vector<std::uint32_t>(2048);
+    };
+    static const std::string stats_dir = ps2::os::env("PS2_VU_STATS");
+    static std::map<std::pair<std::uint32_t, std::uint32_t>, Stat> stats;
+    Stat *stat = nullptr;
+    if (n == 1 && !stats_dir.empty()) [[unlikely]] {
+        static std::uint32_t code_crc = 0;
+        static std::uint64_t crc_generation = ~0ull;
+        if (crc_generation != g_code_generation[1]) {
+            crc_generation = g_code_generation[1];
+            std::uint32_t c = ~0u;
+            for (std::uint32_t i = 0; i < 16384; ++i) {
+                c ^= u.code[i];
+                for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            }
+            code_crc = ~c;
+        }
+        const auto key = std::make_pair(address & u.code_mask, code_crc);
+        const bool fresh = stats.find(key) == stats.end();
+        stat = &stats[key];
+        ++stat->calls;
+        if (fresh) {
+            char name[64];
+            std::snprintf(name, sizeof name, "/%04X_%08X.bin", key.first, key.second);
+            if (std::FILE *f = os::open(stats_dir + name, "wb")) {
+                std::fwrite(u.code, 1, 16384, f);
+                std::fclose(f);
+            }
+        }
+        static const struct AtExit {
+            ~AtExit() {
+                if (std::FILE *f = os::open(stats_dir + "/stats.txt", "w")) {
+                    for (const auto &[k, v] : stats) {
+                        std::fprintf(f, "program %04X_%08X calls %llu steps %llu\n", k.first, k.second, static_cast<unsigned long long>(v.calls), static_cast<unsigned long long>(v.steps));
+                        for (std::uint32_t i = 0; i < 2048; ++i)
+                            if (v.hits[i]) std::fprintf(f, "  pc %04X %u\n", i * 8, v.hits[i]);
+                    }
+                    std::fclose(f);
+                }
+            }
+        } at_exit;
+    }
+    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
+        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (stat) [[unlikely]] {
+            ++stat->steps;
+            ++stat->hits[pc >> 3];
+        }
+        std::uint32_t lo, hi;
+        lo = load<std::uint32_t>(u.code + pc);
+        hi = load<std::uint32_t>(u.code + pc + 4);
+        Decoded &d = cache[pc >> 3];
+        if (!d.valid || d.lo != lo || d.hi != hi) {
+            d = decode_upper(lo, hi);
+            if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
+        }
+        const std::uint32_t current = pc;
+        pc = npc;
+        npc = (npc + 8u) & u.code_mask;
+        if (clock) {
+            pipe.t = issue_cycle(d.use, pipe.t + 1u, vf_ready, vi_ready, pipe.q_ready);
+            retire(d.use, pipe.t, vf_ready, vi_ready);
+        } else {
+            ++pipe.t;
+        }
+        read_q(u, pipe, r, current, hi);
+        fast_upper(r, d, out);
+        std::uint16_t was[16];
+        view.snapshot(r, was);
+        view.arm(u, r);
+        if (hi & 0x80000000u) {
+            r.i = lo;
+        } else {
+            bool branch = false;
+            std::uint32_t target = npc;
+            lower(u, lo, current, target, branch);
+            if (branch) npc = target;
+            if (branch && record_jumps && n == 1 && ((lo >> 25) == 0x24u || (lo >> 25) == 0x25u)) lookup(target);
+        }
+        u.branch_vi = nullptr;
+        view.commit(was, lo, hi);
+        if (out.target > 0) {
+            Reg128 &dst = out.target == kAcc ? r.acc : r.vf[out.target];
+            for (int i = 0; i < 4; ++i)
+                if (out.dest & (8u >> i)) dst.w[i] = out.value.w[i];
+        }
+        if (out.target >= 0 && out.flags && flags) {
+            set_flags(r, out.value, out.dest);
+            pipe.set_mac(r.mac, r.status);
+        }
+        if (u.fsset >= 0) {
+            r.status = (r.status & 0x3Fu) | static_cast<std::uint32_t>(u.fsset);
+            pipe.force_mac(r.mac, r.status);
+            u.fsset = -1;
+        }
+        if (out.has_clip) {
+            r.clip = out.clip;
+            pipe.set_clip(out.clip, pipe.t);
+        }
+        r.vf[0].d[0] = 0;
+        r.vf[0].w[2] = 0;
+        r.vf[0].w[3] = fp::kOne;
+        r.vi[0] = 0;
+        if (ending) {
+            pipe.flush_q(r);
+            r.tpc = pc;
+            return;
+        }
+        if (hi & 0x40000000u) ending = true;
+    }
+    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+    if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
+        std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", r.vi[i]);
+        std::fprintf(stderr, "\n[vu%d] code around pc:", n);
+        for (std::uint32_t k = 0; k < 8; ++k) {
+            const std::uint32_t a = (pc + k * 8u - 24u) & u.code_mask;
+            std::uint32_t lo, hi;
+            lo = load<std::uint32_t>(u.code + a);
+            hi = load<std::uint32_t>(u.code + a + 4);
+            std::fprintf(stderr, " [%04X] %08X %08X", a, hi, lo);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+void run(int n, std::uint32_t address) {
+    if (n == 0) {
+        static const bool report = [] {
+            if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
+                std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",
+                    static_cast<unsigned long long>(g_vu0_compiled), static_cast<unsigned long long>(g_vu0_interpreted),
+                    static_cast<unsigned long long>(g_vu0_checked), static_cast<unsigned long long>(g_vu0_mismatches));
+            });
+            return true;
+        }();
+        (void)report;
+        const bool compiled = run_compiled_vu0(address);
+        if (compiled) ++g_vu0_compiled; else ++g_vu0_interpreted;
+        static const bool stats = std::getenv("PS2_VU0_STATS") != nullptr;
+        if (stats && (g_vu0_compiled + g_vu0_interpreted) % 1000000 == 0)
+            std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu\n", static_cast<unsigned long long>(g_vu0_compiled), static_cast<unsigned long long>(g_vu0_interpreted));
+        if (compiled) return;
+    }
+    static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
+    if (n == 1 && !exact) { interpret(n, address); return; }
+    run_reference(n, address);
+}
+
+void run_reference(int n, std::uint32_t address) {
+    if (n == 1) floats1();
+    Unit u = unit_of(n);
+    Vu0Regs &r = *u.regs;
+    if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
+    static const bool log_calls = std::getenv("PS2_VU0_LOG") != nullptr;
+    auto log_state = [&](const char *tag) {  // PS2_VU0_LOG=1: what each VU0 call sees and leaves (hashes of the code, the data and the registers), to compare two runs
+        auto fnv = [](const void *p, std::size_t len) { std::uint32_t h = 2166136261u; for (std::size_t i = 0; i < len; ++i) h = (h ^ static_cast<const std::uint8_t *>(p)[i]) * 16777619u; return h; };
+        std::fprintf(stderr, "[%s] frame %llu addr %04X code %08X data %08X vf %08X vi", tag, static_cast<unsigned long long>(frame_count()), address, fnv(u.code, 4096), fnv(g_vu0_mem, 4096), fnv(u.regs->vf, 32 * 16));
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", u.regs->vi[i]);
+        std::fprintf(stderr, " q %08X i %08X r %08X mac %04X st %03X clip %06X acc %08X\n", u.regs->q, u.regs->i, u.regs->r, u.regs->mac, u.regs->status, u.regs->clip, fnv(&u.regs->acc, 16));
+    };
+    if (log_calls && n == 0) log_state("vu0call");
+    const bool clock = g_clock_used[n];
+    vuops::FlagPipe pipe;
+    pipe.start(r);
+    u.pipe = &pipe;
+    std::uint32_t vf_ready[32][4] = {}, vi_ready[16] = {};
+    Decoded *cache = g_decoded[n];
+    std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
+    bool ending = false;
+    BranchView view;
+    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
+        if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        std::uint32_t lo, hi;
+        lo = load<std::uint32_t>(u.code + pc);
+        hi = load<std::uint32_t>(u.code + pc + 4);
+        const std::uint32_t current = pc;
+        pc = npc;
+        npc = (npc + 8u) & u.code_mask;
+        if (clock) {
+            Decoded &d = cache[current >> 3];
+            if (!d.valid || d.lo != lo || d.hi != hi) d = decode_upper(lo, hi);
+            pipe.t = issue_cycle(d.use, pipe.t + 1u, vf_ready, vi_ready, pipe.q_ready);
+            retire(d.use, pipe.t, vf_ready, vi_ready);
+        } else {
+            ++pipe.t;
+        }
+        read_q(u, pipe, r, current, hi);
+        UpperOut out = upper(r, hi);
+        bool branch = false;
+        std::uint16_t was[16];
+        view.snapshot(r, was);
+        view.arm(u, r);
+        if (hi & 0x80000000u) {
+            r.i = lo;
+        } else {
+            std::uint32_t target = npc;
+            lower(u, lo, current, target, branch);
+            if (branch) npc = target;
+            if (branch && n == 0 && (lo >> 25) == 0x25u) note_vu0_call(target);
+        }
+        u.branch_vi = nullptr;
+        view.commit(was, lo, hi);
+        commit(r, out);
+        if (out.target >= 0 && out.flags) pipe.set_mac(r.mac, r.status);
+        if (u.fsset >= 0) {
+            r.status = (r.status & 0x3Fu) | static_cast<std::uint32_t>(u.fsset);
+            pipe.force_mac(r.mac, r.status);
+            u.fsset = -1;
+        }
+        if (out.has_clip) {
+            r.clip = out.clip;
+            pipe.set_clip(out.clip, pipe.t);
+        }
+        r.vf[0].d[0] = 0;
+        r.vf[0].w[2] = 0;
+        r.vf[0].w[3] = fp::kOne;
+        r.vi[0] = 0;
+        if (ending) {
+            if (log_calls && n == 0) log_state("vu0ret");
+            pipe.flush_q(r);
+            r.tpc = pc;
+            return;
+        }
+        if (hi & 0x40000000u) ending = true;
+    }
+    std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
+    if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
+        std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %04X", r.vi[i]);
+        std::fprintf(stderr, "\n[vu%d] code around pc:", n);
+        for (std::uint32_t k = 0; k < 8; ++k) {
+            const std::uint32_t a = (pc + k * 8u - 24u) & u.code_mask;
+            std::uint32_t lo, hi;
+            lo = load<std::uint32_t>(u.code + a);
+            hi = load<std::uint32_t>(u.code + a + 4);
+            std::fprintf(stderr, " [%04X] %08X %08X", a, hi, lo);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+}
+
+namespace ps2 {
+
+void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
+
+void vu0_run_check(const Vu0Regs &run, const Vu0Regs &calls, std::uint32_t pc) {
+    static std::uint32_t runs = 0, bad = 0;
+    ++runs;
+    if (std::memcmp(run.vf, calls.vf, sizeof run.vf) != 0 || std::memcmp(&run.acc, &calls.acc, sizeof run.acc) != 0) {
+        if (++bad <= 40) {
+            int reg = 32;
+            for (int i = 0; i < 32 && reg == 32; ++i)
+                if (std::memcmp(&run.vf[i], &calls.vf[i], 16) != 0) reg = i;
+            const Reg128 &a = reg < 32 ? run.vf[reg] : run.acc, &b = reg < 32 ? calls.vf[reg] : calls.acc;
+            std::fprintf(stderr, "[vu0-run] %08X: register %d is %08X %08X %08X %08X, the calls leave %08X %08X %08X %08X\n", pc, reg, a.w[0], a.w[1], a.w[2], a.w[3],
+                         b.w[0], b.w[1], b.w[2], b.w[3]);
+        }
+    }
+    if ((runs & 0xFFFFFu) == 0) std::fprintf(stderr, "[vu0-run] %u runs compared, %u differ\n", runs, bad);
+}
+
+}
+
+__attribute__((weak)) void register_generated_vu() {}
+
+namespace ps2::vu {
+
+// PS2_DUMP_VU1AT (see the GS draw trace): the vector registers and the 16 KiB of data memory of unit 1, as text, at one primitive.
+void trace_dump(const char *path) {
+    std::FILE *f = std::fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < 32; ++i) {
+        float v[4];
+        std::memcpy(v, &g_vu1.vf[i], 16);
+        std::fprintf(f, "vf%02d %g %g %g %g\n", i, v[0], v[1], v[2], v[3]);
+    }
+    for (int qw = 0; qw < 1024; ++qw) {
+        float v[4];
+        std::uint32_t w[4];
+        std::memcpy(v, g_vu1_mem + qw * 16, 16);
+        std::memcpy(w, g_vu1_mem + qw * 16, 16);
+        std::fprintf(f, "m%03X %08X %08X %08X %08X | %g %g %g %g\n", qw, w[0], w[1], w[2], w[3], v[0], v[1], v[2], v[3]);
+    }
+    std::fclose(f);
+}
+
+void state(ps2::state::Stream &s) {
+    floats1();
+    s.tag("vu");
+    s.pod(g_vu1);
+    s.pod(g_top);
+    s.pod(g_itop);
+    s.bytes(g_vu0_code, sizeof g_vu0_code);
+    // (a state has the data memories little-endian: turned around a save or a load when they are kept in the host's order)
+    if (s.saving()) vu_memory_swap(g_vu0_mem, sizeof g_vu0_mem), vu_memory_swap(g_vu1_mem, sizeof g_vu1_mem);
+    s.bytes(g_vu0_mem, sizeof g_vu0_mem);
+    s.bytes(g_vu1_code, sizeof g_vu1_code);
+    s.bytes(g_vu1_mem, sizeof g_vu1_mem);
+    vu_memory_swap(g_vu0_mem, sizeof g_vu0_mem);
+    vu_memory_swap(g_vu1_mem, sizeof g_vu1_mem);
+    if (s.loading()) {
+        code_changed(0);
+        code_changed(1);
+    }
+}
+
+}
