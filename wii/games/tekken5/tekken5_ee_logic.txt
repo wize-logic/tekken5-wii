@@ -1,0 +1,10 @@
+# parts of the fighters' game logic of every frame (wii/games/tekken5/tekken5_ee_logic.cpp)
+0022E0B0 t5_logic_ground    r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3 kf=f1,f2,f3,f4,f5,f6,f7,f8,f9 kv=vf16,vf31 km=facc,flags,fcr
+00225CE8 t5_logic_all_ready r=a0,a1,sp w=v0 k=v1,a0
+002BEFC8 t5_logic_point_step r=a0,a1,a2,a3,t0,t1,t2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf16,vf31 km=facc,flags,q,fcr,hilo
+002BE848 t5_logic_reach r=a0,a1,a2,a3,t0,t1,t2,t3,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf15,vf16,vf18,vf31,acc km=facc,flags,q,fcr,hilo
+# (reached only from host code as things stand: 0x2072D8 and 0x25E948 from t5_fighter_update_bones, 0x224590 from
+# t5_upd_keep_out and t5_math_wall_probe, which call the game's code for them)
+002072D8 t5_logic_keep_joints_out r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf28,vf29,acc km=facc,flags,q,fcr,hilo
+0025E948 t5_logic_pose_turns r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1 km=facc,flags,q,fcr,hilo
+00224590 t5_logic_things_near r=a0,a1,a2,v0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf4,vf5,vf6,vf7,vf16,acc km=facc,flags,q,fcr

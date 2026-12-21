@@ -1,0 +1,6 @@
+# what the fight module spends a scene change in: the archives' LZ, the heap of the loaded objects, the list by key
+# (wii/games/tekken5/tekken5_ee_load.cpp)
+001F1250 t5_lz         r=a0,a1 k=v0,v1,a0,a1,a2,a3,t0,t1,t2
+0032C1B8 t5_heap_take  r=a0,a1,sp w=v0 k=v1,a0,a1,a2,a3,t0,t1,t2,t3,t4
+00339E58 t5_keyed_add  r=a0,a1,a2,a3,t0,t1,t2,t3,sp w=v0 k=v1,a0,a1,a2,t4,t5,t6,t7,t8,t9
+0033A010 t5_keyed_drop r=a0,a1 k=v0,v1,a0,a1,a2,a3,t0,t1,t2

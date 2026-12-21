@@ -1,0 +1,7 @@
+# the fighters' update: wii/games/tekken5/tekken5_ee_upd.cpp
+0025A310 t5_upd_pose r=a0,a1,a2,a3,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3
+0025C210 t5_upd_quat     r=a0,a1 w=v0 km=flags
+00224518 t5_upd_consider r=a0,a1,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3
+00206180 t5_upd_push     r=a0,a1,a2,a3,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf16,vf28,vf29,vf31,acc km=facc,flags,q,fcr,hilo
+00206E08 t5_upd_keep_out  r=a0,a1,a2,a3,v0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf16,vf28,vf29,vf31,acc km=facc,flags,q,fcr,hilo
+0022DE10 t5_upd_floors    r=a0,a1,a2,a3,t0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9 km=facc,fcr,flags

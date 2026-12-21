@@ -1,0 +1,10 @@
+# the renderer's lists by texture and the sorted parts (tekken5_ee_tex.cpp)
+00320618 t5_tex_link         r=a1,a2,a3,t0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0031F998 t5_tex_first        r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0033EBE0 t5_tex_node         r=a0,a1,a2,a3,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00320670 t5_tex_sorted       r=a0,a1,a2,a3,t0,t1,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00320788 t5_tex_sorted_first r=a0,a1,a2,a3,t0,t1,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0033ECA0 t5_tex_flush        r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0031F5B0 t5_tex_upload       r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322750 t5_tex_depth        r=a0 k=v0,v1 km=flags
+00322190 t5_tex_table        w=v0 k=v1

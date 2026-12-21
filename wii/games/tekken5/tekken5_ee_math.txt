@@ -1,0 +1,10 @@
+# the fight's probe for walls and the game's small library of matrices and angles (wii/games/tekken5/tekken5_ee_math.cpp)
+00207BF8 t5_math_wall_probe r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf16,vf28,vf29,vf31,acc km=facc,flags,q,fcr
+00211CE8 t5_math_sincos     r=v0,gp w=v0,v1 km=flags,fcr
+002132C0 t5_math_rot_y      r=a0,v0,sp,gp w=v0,v1 km=flags,fcr
+00213268 t5_math_rot_x      r=a0,v0,sp,gp w=v0,v1 km=flags,fcr
+002131A8 t5_math_rot_xyz    r=a0,a1,v0,sp,gp w=v0,v1 km=flags,fcr
+00212988 t5_math_turn_y     r=a0,a1,v0,sp,gp w=v0,v1 km=flags,fcr
+00212478 t5_math_transform  r=a0,a1,a2 km=flags
+00211DD0 t5_math_vadd       r=a0,a1,a2 km=flags
+00212700 t5_math_identity   r=a0 w=v0

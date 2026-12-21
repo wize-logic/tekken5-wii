@@ -1,0 +1,7 @@
+# what StarBlade (TK5DATA3 entry 6) calls of the boot program, and its renderer: tekken5_ee_starblade.cpp
+image a_00488000_TK5DATA3_06
+0010B668 sb_packet_ad    r=a0,a1,a2 w=v0,a1
+004FCCA8 sb_polygon      r=a0,a1,a2,a3,t0,t1,sp k=v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 km=hilo
+004FD280 sb_face         r=a0,a1,a2,a3,t0,sp k=v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 km=hilo
+004FC868 sb_model_points r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10 kv=vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf16,acc km=flags
+004FD948 sb_polygon_packet r=a0,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2

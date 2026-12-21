@@ -1,0 +1,39 @@
+# Tekken 5 (SLUS-21059): the functions of the fight module that wii/games/tekken5/tekken5_ee.cpp has host code for
+# (eerecomp --natives; the columns are explained in runtime/include/ps2/ee_native.hpp).
+image a_001F0180_TK5DATA3_05
+003405D8 t5_gather    r=a0,a1,a2 w=v0 k=v1,a0,a2,a3,t0,t1
+00212050 t5_dot3      r=a0,a1 kf=f1,f2,f3,f4,f5 km=facc
+00211E10 t5_vsub      r=a0,a1,a2 kv=vf16,vf31 km=flags
+00211F68 t5_normalize r=a0,a1 w=v0 k=at kf=f0,f1,f2,f3 kv=vf1,vf16 km=facc,flags
+002124E8 t5_matmul    r=a0,a1,a2 kv=vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,acc km=flags
+0033F760 t5_flag16      r=a0,a1 w=v0 k=v1
+00224648 t5_find        r=a0,a1,sp w=v0 k=v1,a0,a2,a3
+003494D8 t5_matrix_push r=a0,a1,sp k=v0,v1,a0,a1,a2
+00349608 t5_matrix_pop  r=a0,sp k=v0,v1,a0,a1,a2
+0033F1A8 t5_sort_depth  r=a1,a2,a3,t0,sp k=v0,v1,a0,a1,a2,a3,t0,t1,t2 kf=f0,f1 km=fcr
+0031ED98 t5_pool_take   r=a0,a1,a2 w=v0 k=v1,a0,a1,a2,a3,t0,t1,t2,t3
+00322288 t5_mark_blocks r=a0 k=v0,v1,a1
+0033F408 t5_plane_y     r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+0033F470 t5_plane_z     r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=acc km=flags
+# (the next two call the game's own functions for half of what they do, ee::call_guest; they gain only because the
+# lists are built in the scratchpad, which host code reaches in place and the translation by a call)
+003496D0 t5_list_head   r=a1,a2,a3,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00349FC8 t5_part_emit   r=a0,a1,a2,a3,t0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00338860 t5_buffer_free r=a0 k=v0,v1,a0,a1,a2,a3
+00349A78 t5_list_link   r=a0,a1,a2,a3,t0,t1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f12
+003490D8 t5_group_seen      r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+003492D0 t5_bone_group_seen r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00345C60 t5_part      r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003465D0 t5_bone_part r=a0,a1,a2,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003491D8 t5_part_flags r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+003493E0 t5_part_flags r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00345DA0 t5_group      r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00346740 t5_bone_group r=a0,a1,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00345E40 t5_object      r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00346848 t5_bone_object r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+0033F990 t5_lights r=a0,a1,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+# the fight's own arithmetic
+002DD030 t5_angle        r=gp k=at,v0,v1,a0 kf=f1,f2,f3,f13 km=fcr
+00207A50 t5_wall_crossed r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13 kv=vf1,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf16,vf28,vf29,vf31,acc km=facc,flags,q,fcr
+# Sony's libmpeg 3.0 in the boot program, called from the movie player (0x318AA8): runtime/src/ipu/mpeg_native.inc
+00104420 libmpeg_get_picture r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 km=hilo

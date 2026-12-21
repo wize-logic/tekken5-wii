@@ -1,0 +1,5 @@
+# the fighters' secondary bones (hair, cloth): tekken5_ee_dyn.cpp
+002DD1E0 t5_dyn_rotation r=a1,a2,gp k=v0,v1,a0,a3,t0,t1
+002D6480 t5_dyn_bone     r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1
+0032DF50 t5_dyn_world_push r=gp w=v0,v1
+0032DF80 t5_dyn_world_pop  r=gp w=v0,v1

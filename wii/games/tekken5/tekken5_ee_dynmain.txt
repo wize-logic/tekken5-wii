@@ -1,0 +1,2 @@
+# the fighters' secondary bones (hair, cloth): the per-fighter dynamics update, tekken5_ee_dynmain.cpp
+003006E8 t5_dynmain_update r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf2,vf3,vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,vf12,vf13,vf14,vf15,vf16,vf17,vf18,vf19,vf20,vf21,vf22,vf23,vf24,vf25,vf26,vf27,acc km=facc,q,flags,hilo,fcr

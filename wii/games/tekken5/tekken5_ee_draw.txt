@@ -1,0 +1,20 @@
+# the rest of the draw phase: tekken5_ee_draw.cpp
+00345F60 t5_draw_object_seen    r=a0,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,acc km=flags
+00322C70 t5_draw_block_view     r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322B88 t5_draw_block_clip     r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322818 t5_draw_block_camera   r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322C08 t5_draw_block_screen   r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0033F658 t5_draw_block_fog      r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003396C8 t5_draw_camera_word    r=a0,a1,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00339688 t5_draw_camera_depth   r=a0,a1,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003225D8 t5_draw_eye            r=a0,a1,a2,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322398 t5_draw_camera_tag     r=a0,a1,a2,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003230D8 t5_draw_light_colours  r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00323248 t5_draw_light_colours2 r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003231F8 t5_draw_light_ambient  r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00322D80 t5_draw_light_rows     r=a0,sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0033FC48 t5_draw_lights_eye     r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+003400A8 t5_draw_lights_asked   r=a0,a1,a2,a3,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+00341C28 t5_draw_part_scroll    r=a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6 km=fcr
+003470E0 t5_draw_scroll         r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6 km=fcr
+0034AE10 t5_draw_part_extra     r=a0,a1,a2,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9

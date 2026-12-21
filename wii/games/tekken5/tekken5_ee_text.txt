@@ -1,0 +1,7 @@
+# the HUD text and draw-side leaves: tekken5_ee_text.cpp
+002D7300 t5_text_layout r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f12 kv=vf1,vf2,vf3,acc km=flags,hilo,fcr
+002FFE38 t5_text_skeleton r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,acc km=flags
+0032E3F0 t5_text_inverse r=sp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5 km=fcr
+0032B9D8 t5_text_look r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8 kv=vf1,vf2,vf3,vf4,vf5,vf24,vf25,vf26,vf27,acc km=facc,q,flags,fcr
+00358188 t5_text_level r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0 km=fcr
+0035D538 t5_text_voices r=sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 km=facc,hilo,fcr

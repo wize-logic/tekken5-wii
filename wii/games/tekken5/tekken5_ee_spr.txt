@@ -1,0 +1,5 @@
+# Tekken 5 (SLUS-21059): the sprite / effect builders of the draw phase (wii/games/tekken5/tekken5_ee_spr.cpp)
+00325DE0 t5_spr_build r=a0,a1,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f12 kv=vf1,vf2,vf3,acc km=flags,hilo,fcr
+00326180 t5_spr_head  r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3 km=flags,hilo
+00326048 t5_spr_tail  r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0 kv=vf1
+00342CC0 t5_spr_link  r=a0,a1,a2,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f12 kv=vf1,acc km=flags,fcr

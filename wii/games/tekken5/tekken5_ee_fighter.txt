@@ -1,0 +1,15 @@
+# what is left of the fighters' update and leaves of the draw phase (wii/games/tekken5/tekken5_ee_fighter.cpp)
+002FBF48 t5_fighter_set_fade r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf2,vf16,vf17 km=facc,flags,fcr
+002FE650 t5_fighter_bones    r=a0,a1 k=v0,v1,a0,a1,a2,a3,t0 kv=vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,acc km=flags
+002FEA78 t5_fighter_skin     r=a0,sp k=v0,v1,a1,a2,a3,t0 kv=vf4,vf5,vf6,vf7,vf8,vf9,vf10,vf11,acc km=flags
+002421A8 t5_fighter_drop_unflagged r=a0,sp,gp k=v0,v1,a0,a1,a2,a3
+0025C6D8 t5_fighter_quat_of    r=a0,a1 k=at kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15 km=fcr
+00262C78 t5_fighter_pack_turns r=a0,a1,sp k=at,v0,v1,a0,a1,a2,a3 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15 km=fcr
+0025FAC8 t5_fighter_apply_channels r=a0,a1,a2,a3,t0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1 kv=vf1,vf12,vf13,vf14,vf15,vf16,vf17,vf18,acc km=flags
+00211EB0 t5_fighter_scale3      r=a0,a1,v0 w=v0 km=flags
+00211E90 t5_fighter_scale4      r=a0,a1,v0 w=v0 km=flags
+00212030 t5_fighter_cross       r=a0,a1,a2 km=flags
+002126B8 t5_fighter_copy_matrix r=a0,a1 k=v0,v1
+0025E1A0 t5_fighter_pose_bones  r=a0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf2,vf3,vf12,vf13,vf14,vf15,vf16,vf17,vf18,acc km=facc,flags,q,fcr,hilo
+0023B2E0 t5_fighter_place_effect r=a0,a2,v0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf2,vf3,acc km=facc,flags,q,fcr
+002BD528 t5_fighter_update_bones r=a0,v0,sp,gp k=at,v0,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kf=f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19 kv=vf1,vf16 km=facc,flags,q,fcr,hilo

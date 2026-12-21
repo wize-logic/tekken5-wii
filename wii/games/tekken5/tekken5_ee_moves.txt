@@ -1,0 +1,4 @@
+# the fighters' move lists: commands, conditions and the scan for the next move (wii/games/tekken5/tekken5_ee_moves.cpp)
+00278CB8 t5_moves_command    r=a0,a1,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0027EB60 t5_moves_conditions r=a0,a1,a2,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9
+0027A138 t5_moves_scan       r=a0,a1,a2,a3,sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9

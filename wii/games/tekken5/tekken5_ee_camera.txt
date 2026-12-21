@@ -1,0 +1,9 @@
+# the camera's derived matrices: tekken5_ee_camera.cpp
+003393E0 t5_camera_view         r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,vf5,vf24,vf25,vf26,vf27,acc kf=f0,f1,f2,f3 km=q,flags,fcr
+00339468 t5_camera_projection   r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,vf5,vf24,vf25,vf26,vf27,acc kf=f0,f1,f2,f3,f4,f5 km=q,flags,fcr
+00339530 t5_camera_screen       r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,vf5,vf24,vf25,vf26,vf27,acc kf=f0,f1,f2,f3 km=q,flags,fcr
+003395B8 t5_camera_range        r=a0,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4,t5,t6,t7,t8,t9 kv=vf1,vf2,vf3,vf4,vf5,vf24,vf25,vf26,vf27,acc kf=f0,f1,f2,f3 km=q,flags,fcr
+001F50A8 t5_camera_clear_marks  r=sp,gp w=v0 k=at,v1,a0,a1
+00335660 t5_camera_gs_setup     r=sp,gp w=v0 k=at,v1,a0,a1,a2,a3,t0
+002DF450 t5_camera_sort_list    r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2,t3,t4 kf=f0,f1 km=fcr
+00330AA0 t5_camera_glyph        r=a0,a1,sp w=v0 k=at,v1,a0,a1,a2,a3,t0,t1,t2
